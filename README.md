@@ -2,7 +2,7 @@
 
 The reference intake for [NICE](https://github.com/JGJP/nice-protocol), a protocol for how an AI agent takes part in text chat, and a playground for trying it in the browser.
 
-**[Open the playground](https://jgjp.github.io/nice-intake/)**
+**[Open the playground](https://playground-production-34040b7a.up.railway.app/)**
 
 ## What is here
 
@@ -13,6 +13,7 @@ The reference intake for [NICE](https://github.com/JGJP/nice-protocol), a protoc
 | [`SPEC_COMMIT`](SPEC_COMMIT) | The commit of nice-protocol whose scenarios the tests run. |
 | [`playground/`](playground) | A static page where you chat as any participant and watch each decision, timer and judgement. |
 | [`playground/engine/`](playground/engine) | A small crate that builds the reference intake to WebAssembly for the page. |
+| [`server/server.mjs`](server/server.mjs) | A small Node server, with no dependencies, that serves the page and answers its judgements with [Jev](https://docs.typesafe.ai). |
 
 ## Testing
 
@@ -27,10 +28,14 @@ The first run downloads the scenarios for the pinned commit into `target/spec/`.
 ```sh
 rustup target add wasm32-unknown-unknown   # once
 scripts/build_playground.sh
-python3 -m http.server -d playground 8000  # then open http://localhost:8000
+TYPESAFE_API_KEY=... node server/server.mjs   # then open http://localhost:8000
 ```
 
-The agent's replies are pre-written. The three judgements are answered by simple coded rules in `playground/app.js`, which you can override in the page; no model is called.
+The agent's replies are pre-written. The three judgements (addressed, complete, loop) are put to Jev, a small decision model, as yes/no questions; the questions are in `server/server.mjs`. Without `TYPESAFE_API_KEY`, or on a plain static host, the page falls back to simple coded rules in `playground/app.js`. Either way you can force any answer, or a failure, in the page.
+
+## Deployment
+
+The playground runs on [Railway](https://railway.com) as one service built from the `Dockerfile`, redeployed on every push to `main`. The TypeSafe API key is a Railway variable. The judge endpoint allows 60 requests a minute per address.
 
 ## Contributing
 
