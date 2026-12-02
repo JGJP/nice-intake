@@ -31,6 +31,8 @@ async function loadEngine(url, judge) {
     reset: (config) => wasm.reset(write(Object.entries(config).map(([key, value]) => `${key}=${value}`).join("\n"))),
     handle: (fields, now) => outputs(wasm.handle(write(fields.join(SEP)), now)),
     tick: (now) => outputs(wasm.tick(now)),
+    snapshot: () => wasm.snapshot(),
+    restore: () => wasm.restore(),
     nextDeadline: () => time(wasm.next_deadline()),
     hardCap: () => time(wasm.hard_cap()),
     waiting: () => ["none", "agent", "quiet", "typing", "incomplete"][wasm.waiting()],

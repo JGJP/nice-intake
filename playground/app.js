@@ -67,6 +67,13 @@ let clock = 0;
 let typingAs = null;
 let typingStarted = 0;
 let deadlineTimer, agentTimer, typingTimer;
+// Engine calls run one at a time, in order. `generation` changes on reset so stale ones are dropped.
+let queue = Promise.resolve();
+let generation = 0;
+// Jev's answers for the operation in progress, and the first question a rehearsal could not answer.
+let answers = new Map();
+let missing = null;
+let rehearsing = false;
 
 // The stand-in judgements: each returns an answer and the reason for it.
 const RULES = {
@@ -100,11 +107,90 @@ const RULES = {
 function judge(kind, payload) {
   const name = ["addressed", "complete", "loop"][kind];
   const mode = $(`judge-${name}`).value;
-  const [answer, reason] =
-    mode === "auto" ? RULES[name](payload) : mode === "fail" ? [null, "forced to fail"] : [mode === "yes", "forced"];
+  let answer, reason;
+  if (mode === "jev") {
+    const key = `${name}${SEP}${payload}`;
+    if (!answers.has(key)) {
+      missing ??= { name, payload, key };
+      return -1;
+    }
+    [answer, reason] = answers.get(key);
+  } else {
+    [answer, reason] = mode === "auto" ? RULES[name](payload) : mode === "fail" ? [null, "forced to fail"] : [mode === "yes", "forced"];
+  }
   const label = answer === null ? "failed" : ANSWERS[name][answer ? 0 : 1];
-  log("judgement", `${name}: ${label} (${reason})`);
+  if (!rehearsing) log("judgement", `${name}: ${label} (${reason})`);
   return answer === null ? -1 : Number(answer);
+}
+
+function describe(message) {
+  const person = PEOPLE[message.sender];
+  const target = messages.get(message.replyTo);
+  return {
+    from: person.name,
+    kind: person.kind,
+    text: message.text,
+    ...(target && { replying_to: { from: PEOPLE[target.sender].name, text: target.text } }),
+  };
+}
+
+// Asks the server to put one judgement to Jev. A failed call is a failed judgement, as in the spec.
+async function askJev({ name, payload }) {
+  const [subject, rest] = name === "addressed" ? payload.split(SEP) : [null, payload];
+  const turn = rest.split(",").filter(Boolean);
+  const start = Math.min(...[subject, ...turn].filter(Boolean).map((id) => order.indexOf(id)));
+  const people = config.kind === "direct" ? [identity, SELF] : Object.keys(PEOPLE);
+  const body = {
+    judgement: name,
+    conversation: config.kind,
+    participants: people.map((id) => ({ name: PEOPLE[id].name, kind: PEOPLE[id].kind })),
+    earlier: live(order.slice(0, start)).slice(-12).map(describe),
+    working_on: busy ? live(busy.ids).map(describe) : [],
+    turn: live(turn).map(describe),
+    message: subject ? describe(messages.get(subject)) : null,
+  };
+  try {
+    const response = await fetch("judge", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const { probability } = await response.json();
+    return [probability >= 0.5, `Jev, probability ${probability.toFixed(2)}`];
+  } catch (error) {
+    return [null, `Jev could not be reached: ${error.message}`];
+  }
+}
+
+// The intake asks its judgements synchronously, but Jev is a network call. So an operation is first
+// rehearsed on a snapshot to find the next judgement it needs, and run for real once all are known.
+async function settle(operation, mine) {
+  answers = new Map();
+  for (;;) {
+    missing = null;
+    rehearsing = true;
+    engine.snapshot();
+    operation();
+    engine.restore();
+    rehearsing = false;
+    if (!missing) return operation();
+    const asked = missing;
+    const answer = await askJev(asked);
+    if (mine !== generation) return null;
+    answers.set(asked.key, answer);
+  }
+}
+
+function enqueue(operation, text) {
+  const mine = generation;
+  queue = queue
+    .then(async () => {
+      if (mine !== generation) return;
+      if (text) log("event", text);
+      const outputs = await settle(operation, mine);
+      if (!outputs) return;
+      outputs.forEach(apply);
+      schedule();
+      render();
+    })
+    .catch((error) => log("event", `error: ${error.message}`));
 }
 
 function now() {
@@ -146,6 +232,7 @@ function reset() {
   clearTimeout(deadlineTimer);
   clearTimeout(agentTimer);
   clearTimeout(typingTimer);
+  generation += 1;
   messages = new Map();
   order = [];
   timeline = [];
@@ -162,22 +249,22 @@ function reset() {
   render();
 }
 
+// Timers that lapsed before the event are handled first, each at its own time.
 function feed(fields, text) {
-  if (text) log("event", text);
-  run(engine.handle(fields, now()));
+  const at = now();
+  enqueue(() => [...engine.tick(at - 1), ...engine.handle(fields, at)], text);
+  render();
 }
 
-function run(outputs) {
-  outputs.forEach(apply);
+function schedule() {
   clearTimeout(deadlineTimer);
   const at = engine.nextDeadline();
-  if (at !== null) {
-    deadlineTimer = setTimeout(() => {
-      clock = Math.max(now(), at);
-      run(engine.tick(clock));
-    }, Math.max(0, at - now()));
-  }
-  render();
+  if (at === null) return;
+  deadlineTimer = setTimeout(() => {
+    clock = Math.max(now(), at);
+    const time = clock;
+    enqueue(() => engine.tick(time));
+  }, Math.max(0, at - now()));
 }
 
 function apply(output) {
@@ -390,6 +477,15 @@ async function start() {
   }
   identity = $("identity").value;
   preset("fast");
+  // Without the server (a plain static host) there is no Jev, and the coded rules answer instead.
+  const jev = await fetch("health")
+    .then((response) => response.json())
+    .then((health) => health.jev === true)
+    .catch(() => false);
+  if (!jev) {
+    for (const option of document.querySelectorAll('option[value="jev"]')) option.remove();
+    $("judge-help").textContent = "Simple coded rules answer here, because this copy has no server to ask Jev. Force an answer, or a failure, to reach any path in the spec.";
+  }
   try {
     engine = await loadEngine("nice_engine.wasm", judge);
   } catch (error) {

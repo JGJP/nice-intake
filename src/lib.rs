@@ -126,11 +126,13 @@ enum Phase {
     IncompleteTyping,
 }
 
+#[derive(Clone)]
 struct Entry {
     message: Message,
     addressed: bool,
 }
 
+#[derive(Clone)]
 struct Turn {
     entries: Vec<Entry>,
     phase: Phase,
@@ -153,11 +155,13 @@ impl Turn {
     }
 }
 
+#[derive(Clone)]
 struct Busy {
     /// Messages of the turn the agent is busy with, plus those it was notified of.
     known: HashSet<String>,
 }
 
+#[derive(Clone)]
 pub struct Conversation {
     config: Config,
     turn: Option<Turn>,

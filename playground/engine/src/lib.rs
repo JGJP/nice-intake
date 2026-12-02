@@ -22,6 +22,7 @@ unsafe extern "C" {
 thread_local! {
     static CONVERSATION: RefCell<Option<Conversation>> = const { RefCell::new(None) };
     static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static SNAPSHOT: RefCell<Option<Conversation>> = const { RefCell::new(None) };
 }
 
 struct Page;
@@ -165,6 +166,18 @@ pub extern "C" fn reset(len: usize) {
         backstop: get("backstop").parse().ok(),
     };
     CONVERSATION.set(Some(Conversation::new(config)));
+}
+
+/// Remembers the conversation as it is now, so the page can rehearse a call
+/// to learn which judgements it asks and then `restore`.
+#[unsafe(no_mangle)]
+pub extern "C" fn snapshot() {
+    SNAPSHOT.set(CONVERSATION.with_borrow(Clone::clone));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn restore() {
+    CONVERSATION.set(SNAPSHOT.take());
 }
 
 #[unsafe(no_mangle)]
