@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NICE Playground</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400&family=IBM+Plex+Sans:wght@300;400;600&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="shell">
+  <a class="shell-name" href="./">NICE <strong>Playground</strong></a>
+  <nav>
+    <a href="https://github.com/JGJP/nice-protocol/blob/main/spec/nice.md">Spec</a>
+    <a href="https://github.com/JGJP/nice-intake">GitHub</a>
+  </nav>
+</header>
+<main>
+  <aside class="panel">
+    <section id="settings">
+      <h2>Conversation</h2>
+      <p class="helper">Changing anything here starts a new conversation.</p>
+      <label class="field">Kind
+        <select id="kind"><option value="direct">Direct</option><option value="group">Group</option></select>
+      </label>
+      <fieldset>
+        <legend>Platform capabilities</legend>
+        <label class="check"><input type="checkbox" data-capability="typing" checked> typing</label>
+        <label class="check"><input type="checkbox" data-capability="mentions" checked> mentions</label>
+        <label class="check"><input type="checkbox" data-capability="replies" checked> replies</label>
+        <label class="check"><input type="checkbox" data-capability="edits" checked> edits</label>
+        <label class="check"><input type="checkbox" data-capability="reactions" checked> reactions</label>
+        <label class="check"><input type="checkbox" data-capability="participant_kind" checked> participant_kind</label>
+      </fieldset>
+      <fieldset>
+        <legend>Timers, in seconds</legend>
+        <div class="switcher">
+          <button type="button" data-preset="suggested">Suggested</button>
+          <button type="button" data-preset="fast">Fast</button>
+        </div>
+        <label class="field inline">Typing expiry <input type="number" min="1" data-timer="typing_expiry"></label>
+        <label class="field inline">Quiet window <input type="number" min="1" data-timer="quiet_window"></label>
+        <label class="field inline">Extended quiet window <input type="number" min="1" data-timer="extended_quiet_window"></label>
+        <label class="field inline">Incomplete-turn timeout <input type="number" min="1" data-timer="incomplete_turn_timeout"></label>
+        <label class="field inline">Hard cap <input type="number" min="1" data-timer="hard_cap"></label>
+        <label class="field inline">Loop backstop <input type="number" min="1" id="backstop" placeholder="none"></label>
+      </fieldset>
+    </section>
+    <section>
+      <h2>Judgements</h2>
+      <p class="helper">Simple coded rules answer by default. Force an answer, or a failure, to reach any path in the spec.</p>
+      <label class="field">Addressed
+        <select id="judge-addressed"><option value="auto">Rules decide</option><option value="yes">Addressed</option><option value="no">Not addressed</option><option value="fail">Fail</option></select>
+      </label>
+      <label class="field">Complete
+        <select id="judge-complete"><option value="auto">Rules decide</option><option value="yes">Complete</option><option value="no">Incomplete</option><option value="fail">Fail</option></select>
+      </label>
+      <label class="field">Loop
+        <select id="judge-loop"><option value="auto">Rules decide</option><option value="yes">Loop</option><option value="no">No loop</option><option value="fail">Fail</option></select>
+      </label>
+    </section>
+    <section>
+      <h2>Agent</h2>
+      <p class="helper">A stand-in that posts pre-written replies.</p>
+      <label class="field inline">Working time, in seconds <input type="number" min="0" id="agent-delay" value="2"></label>
+      <label class="check"><input type="checkbox" id="fold" checked> Folds messages it is notified of into its reply</label>
+    </section>
+  </aside>
+
+  <section class="chat">
+    <div class="chat-head">
+      <div>
+        <h1 id="room"></h1>
+        <p class="helper">The reference intake decides when Nice answers.</p>
+      </div>
+      <button type="button" class="ghost" id="reset">Reset</button>
+    </div>
+    <div id="messages"></div>
+    <div id="context" hidden><span id="context-text"></span><button type="button" class="ghost" id="context-cancel">Cancel</button></div>
+    <form id="composer">
+      <select id="identity" aria-label="Speaking as"></select>
+      <input id="text" autocomplete="off" aria-label="Message" placeholder="Message, with @Nice, @Alice, @Bob or @Echo to mention">
+      <button class="primary">Send</button>
+    </form>
+  </section>
+
+  <aside class="panel">
+    <section>
+      <h2>Intake</h2>
+      <p class="status"><span id="tag" class="tag idle">idle</span><span id="note"></span></p>
+      <div class="timer"><span>Quiet window</span><span class="left" id="left-quiet"></span><div class="track"><div id="bar-quiet"></div></div></div>
+      <div class="timer"><span>Incomplete-turn timeout</span><span class="left" id="left-incomplete"></span><div class="track"><div id="bar-incomplete"></div></div></div>
+      <div class="timer"><span>Hard cap</span><span class="left" id="left-cap"></span><div class="track"><div id="bar-cap"></div></div></div>
+    </section>
+    <section class="log">
+      <h2>Log</h2>
+      <ol id="log"></ol>
+    </section>
+  </aside>
+</main>
+
+<template id="empty">
+  <div class="empty">
+    <h2>Things to try</h2>
+    <ul>
+      <li>Send "hey", then "quick question", then a real question, each before the quiet window lapses.</li>
+      <li>Send a message and keep typing a second one past the quiet window.</li>
+      <li>Send "hey, I have a question" and wait for the timeout. The Fast timers make this quicker.</li>
+      <li>Switch to a group conversation, where only messages aimed at Nice get a reply: send "@Bob lunch?", then "@Nice what's the deploy status?".</li>
+      <li>Send a second message while the agent is working, with folding on and then off.</li>
+      <li>In a group, speak as Echo: mention @Nice, then thank it for its reply.</li>
+      <li>Edit a message while the intake waits, or delete the only addressed one.</li>
+    </ul>
+  </div>
+</template>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

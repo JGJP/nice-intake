@@ -1,0 +1,23 @@
+# nice-intake
+
+The reference intake for the NICE protocol and its browser playground. The spec, glossary, ADRs and conformance scenarios live in [nice-protocol](https://github.com/JGJP/nice-protocol); read the spec there before changing behaviour here.
+
+## Forges
+
+- Issues and PRs live on GitHub only.
+- Every push goes to both the GitHub and Codeberg remotes.
+
+## Reference intake
+
+- The crate at the root is the reference intake (`src/lib.rs`) and a runner for the scenarios (`tests/conformance.rs`). Run `cargo test` after any change.
+- `SPEC_COMMIT` names the nice-protocol commit whose scenarios the tests run. `scripts/fetch_spec.sh` downloads them into `target/spec/`.
+- When the intake and a scenario disagree, work out from the spec text which is wrong. If the spec does not say, fix the spec first, in nice-protocol.
+- The intake has no runtime dependencies, no clock and no model. Keep it that way.
+
+## Playground
+
+- `playground/` is a static page with no build step apart from the engine. `playground/engine/` wraps the reference intake for WebAssembly; `scripts/build_playground.sh` builds it to `playground/nice_engine.wasm`, which is not committed.
+- The page must run the reference intake unchanged. Put behaviour in `src/lib.rs`, never in `playground/engine/` or the JavaScript.
+- The judgement rules and the agent's replies in `playground/app.js` are stand-ins, not part of the protocol.
+- The styling follows the Carbon Design System's tokens, written by hand in `playground/style.css`.
+- `.github/workflows/pages.yml` deploys `playground/` to GitHub Pages on every push to `main`.

@@ -1,0 +1,11 @@
+[package]
+name = "nice-intake"
+version = "0.1.0"
+edition = "2024"
+description = "Reference intake for the NICE protocol"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
