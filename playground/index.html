@@ -45,6 +45,7 @@
         <label class="field inline">Extended quiet window <input type="number" min="1" data-timer="extended_quiet_window"></label>
         <label class="field inline">Incomplete-turn timeout <input type="number" min="1" data-timer="incomplete_turn_timeout"></label>
         <label class="field inline">Hard cap <input type="number" min="1" data-timer="hard_cap"></label>
+        <label class="field inline">Acknowledgement timeout <input type="number" min="0" data-timer="acknowledgement_timeout"></label>
         <label class="field inline">Loop backstop <input type="number" min="1" id="backstop" placeholder="none"></label>
       </fieldset>
     </section>
@@ -60,12 +61,19 @@
       <label class="field">Loop
         <select id="judge-loop"><option value="jev">Jev decides</option><option value="auto">Rules decide</option><option value="yes">Loop</option><option value="no">No loop</option><option value="fail">Fail</option></select>
       </label>
+      <label class="field">Effect
+        <select id="judge-effect"><option value="jev">Jev decides</option><option value="auto">Rules decide</option><option value="separate">Separate</option><option value="change">Change</option><option value="cancel">Cancel</option><option value="fail">Fail</option></select>
+      </label>
+      <label class="field">Response
+        <select id="judge-response"><option value="jev">Jev decides</option><option value="auto">Rules decide</option><option value="full">Full</option><option value="minimal">Minimal</option><option value="fail">Fail</option></select>
+      </label>
     </section>
     <section>
       <h2>Agent</h2>
       <p class="helper">A stand-in that posts pre-written replies.</p>
-      <label class="field inline">Working time, in seconds <input type="number" min="0" id="agent-delay" value="2"></label>
-      <label class="check"><input type="checkbox" id="fold" checked> Folds messages it is notified of into its reply</label>
+      <label class="field inline">A reply takes, in seconds <input type="number" min="0" id="agent-delay" value="2"></label>
+      <label class="field inline">A long task takes, in seconds <input type="number" min="1" id="long-task" value="20"></label>
+      <p class="helper">Asking it to migrate, rebuild, export, analyse or audit something starts a long task.</p>
     </section>
   </aside>
 
@@ -93,6 +101,7 @@
       <div class="timer"><span>Quiet window</span><span class="left" id="left-quiet"></span><div class="track"><div id="bar-quiet"></div></div></div>
       <div class="timer"><span>Incomplete-turn timeout</span><span class="left" id="left-incomplete"></span><div class="track"><div id="bar-incomplete"></div></div></div>
       <div class="timer"><span>Hard cap</span><span class="left" id="left-cap"></span><div class="track"><div id="bar-cap"></div></div></div>
+      <div class="timer"><span>Acknowledgement timeout</span><span class="left" id="left-ack"></span><div class="track"><div id="bar-ack"></div></div></div>
     </section>
     <section class="log">
       <h2>Log</h2>
@@ -107,9 +116,11 @@
     <ul>
       <li>Send "hey", then "quick question", then a real question, each before the quiet window lapses.</li>
       <li>Send a message and keep typing a second one past the quiet window.</li>
-      <li>Send "hey, I have a question" and wait for the timeout. The Fast timers make this quicker.</li>
-      <li>Switch to a group conversation, where only messages aimed at Nice get a reply: send "@Bob lunch?", then "@Nice what's the deploy status?".</li>
-      <li>Send a second message while the agent is working, with folding on and then off.</li>
+      <li>Send "hey, I have a question" and wait for the timeout.</li>
+      <li>Ask it to "migrate the staging database". It stays silent, is told to acknowledge, and reports back when done.</li>
+      <li>While it works, ask "what time is standup?", then "only the users table please", then "stop".</li>
+      <li>Reply "great, thanks!" to an answer and get a reaction, not a reply.</li>
+      <li>Switch to a group conversation: as Bob, send "@Alice the deploy failed on db-2", then as Alice "@Nice can you look into that?".</li>
       <li>In a group, speak as Echo: mention @Nice, then thank it for its reply.</li>
       <li>Edit a message while the intake waits, or delete the only addressed one.</li>
     </ul>

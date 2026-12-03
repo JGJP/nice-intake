@@ -6,12 +6,11 @@ const PEOPLE = {
   nice: { name: "Nice", kind: "agent" },
 };
 const PRESETS = {
-  suggested: { typing_expiry: 10, quiet_window: 3, extended_quiet_window: 8, incomplete_turn_timeout: 60, hard_cap: 120 },
-  fast: { typing_expiry: 5, quiet_window: 2, extended_quiet_window: 4, incomplete_turn_timeout: 8, hard_cap: 20 },
+  suggested: { typing_expiry: 10, quiet_window: 3, extended_quiet_window: 8, incomplete_turn_timeout: 60, hard_cap: 120, acknowledgement_timeout: 5 },
+  fast: { typing_expiry: 5, quiet_window: 2, extended_quiet_window: 4, incomplete_turn_timeout: 8, hard_cap: 20, acknowledgement_timeout: 3 },
 };
 const NOTES = {
   none: "no open turn",
-  agent: "new turn held until the agent is done",
   quiet: "quiet window running",
   typing: "waiting for typing to end",
   incomplete: "incomplete turn, waiting for more",
@@ -27,10 +26,16 @@ const MARKERS = {
   dispatch: "handed to the agent",
   prompt: "handed to the agent as incomplete",
 };
+const JUDGEMENTS = ["addressed", "complete", "loop", "effect", "response"];
+// How the yes/no judgements read, and the codes the engine expects for the others.
 const ANSWERS = {
   addressed: ["addressed", "not addressed"],
   complete: ["complete", "incomplete"],
   loop: ["loop", "no loop"],
+};
+const CODES = {
+  effect: { separate: 0, change: 1, cancel: 2 },
+  response: { full: 0, minimal: 1 },
 };
 
 // Pre-written replies, picked by keyword. Nothing here is generated.
@@ -40,15 +45,26 @@ const REPLIES = [
   [/incident|outage|down/, "Checkout was down for 12 minutes yesterday. About 300 orders failed and have been retried."],
   [/thank/, "You're welcome!"],
   [/\b(hi|hey|hello)\b/, "Hello! What can I do for you?"],
-  [/\?/, "Yes, as far as I can tell."],
 ];
+const QUESTION_REPLY = "Yes, as far as I can tell.";
+// Words that point at something said elsewhere, which the agent looks up in the history.
+const POINTER = /\b(that|this|it|those|these|above)\b/;
 const DEFAULT_REPLY = "Done.";
 const PROMPT_REPLY = "It looks like part of your message is missing. What would you like me to do?";
+const STARTED_REPLY = "On it. I will report back when it is done.";
+const FINISHED_REPLY = "Done. The work you asked for is finished.";
+const CHANGED_REPLY = "Understood. I have adjusted the work and will carry on.";
+const STOPPED_REPLY = "Stopped. I have dropped that work.";
+const STILL_WORKING = " I am still working on the earlier request.";
+// Requests the stand-in agent treats as long tasks.
+const LONG = /\b(migrat\w*|rebuild\w*|reindex\w*|export\w*|import\w*|analy[sz]e\w*|audit\w*|long task)\b/;
 
 const LEAD_IN =
   /^(hi|hey|hello|yo|ok(ay)?|so|one more thing|(quick )?question|(can|may|could) i ask( you)?( something| a question)?|((hi|hey|hello)[, ]*)?(i have|i've got|got) a (quick )?question.*)[\s!.,?]*$/;
 const TRAILING = /(\b(and|but|so|or|is|are|was|the|to|for|with|of|a|an|because|that|if|then)|[,:…]|\.\.\.)$/;
-const PLEASANTRY = /\b(thanks?|thank you|welcome|no problem|np|you too|likewise|great|ok(ay)?|cheers|happy to help|glad to help|any ?time)\b|👍/;
+const PLEASANTRY = /\b(thanks?|thank you|welcome|no problem|np|you too|likewise|great|ok(ay)?|cheers|happy to help|glad to help|any ?time|sounds good|got it|perfect|see you|bye)\b|👍/;
+const CANCEL = /\b(stop|cancel|abort|never ?mind|forget it|don't bother|call it off)\b/;
+const CHANGE = /\b(instead|actually|only|just|change|rather|make it|also include|skip)\b/;
 
 const $ = (id) => document.getElementById(id);
 const strip = (text) => text.replace(/@\w+/g, "").trim().toLowerCase();
@@ -59,14 +75,17 @@ let engine, config, identity, started;
 let messages = new Map();
 let order = [];
 let timeline = [];
+// The messages handed to the agent since it became busy, and what the stand-in agent has in progress.
 let busy = null;
+let work = null;
+let sideTimers = new Set();
 let context = null;
 let last = "idle";
 let counter = 0;
 let clock = 0;
 let typingAs = null;
 let typingStarted = 0;
-let deadlineTimer, agentTimer, typingTimer;
+let deadlineTimer, typingTimer;
 // Engine calls run one at a time, in order. `generation` changes on reset so stale ones are dropped.
 let queue = Promise.resolve();
 let generation = 0;
@@ -102,10 +121,22 @@ const RULES = {
       ? [true, "only pleasantries"]
       : [false, "carries something new"];
   },
+  effect(payload) {
+    const text = live(payload.split(SEP)[0].split(",")).map((m) => strip(m.text)).join(" ");
+    if (CANCEL.test(text)) return ["cancel", "it calls the work off"];
+    if (CHANGE.test(text)) return ["change", "it alters the work"];
+    return ["separate", "it is another matter"];
+  },
+  response(payload) {
+    const texts = live(payload.split(",")).map((m) => strip(m.text));
+    return texts.every((text) => PLEASANTRY.test(text) && !text.includes("?"))
+      ? ["minimal", "only thanks or a sign-off"]
+      : ["full", "it needs an answer in words"];
+  },
 };
 
 function judge(kind, payload) {
-  const name = ["addressed", "complete", "loop"][kind];
+  const name = JUDGEMENTS[kind];
   const mode = $(`judge-${name}`).value;
   let answer, reason;
   if (mode === "jev") {
@@ -116,11 +147,13 @@ function judge(kind, payload) {
     }
     [answer, reason] = answers.get(key);
   } else {
-    [answer, reason] = mode === "auto" ? RULES[name](payload) : mode === "fail" ? [null, "forced to fail"] : [mode === "yes", "forced"];
+    [answer, reason] =
+      mode === "auto" ? RULES[name](payload) : mode === "fail" ? [null, "forced to fail"] : [name in CODES ? mode : mode === "yes", "forced"];
   }
-  const label = answer === null ? "failed" : ANSWERS[name][answer ? 0 : 1];
+  const label = answer === null ? "failed" : name in CODES ? answer : ANSWERS[name][answer ? 0 : 1];
   if (!rehearsing) log("judgement", `${name}: ${label} (${reason})`);
-  return answer === null ? -1 : Number(answer);
+  if (answer === null) return -1;
+  return name in CODES ? CODES[name][answer] : Number(answer);
 }
 
 function describe(message) {
@@ -136,8 +169,9 @@ function describe(message) {
 
 // Asks the server to put one judgement to Jev. A failed call is a failed judgement, as in the spec.
 async function askJev({ name, payload }) {
-  const [subject, rest] = name === "addressed" ? payload.split(SEP) : [null, payload];
-  const turn = rest.split(",").filter(Boolean);
+  const parts = payload.split(SEP);
+  const subject = name === "addressed" ? parts[0] : null;
+  const turn = parts[subject ? 1 : 0].split(",").filter(Boolean);
   const start = Math.min(...[subject, ...turn].filter(Boolean).map((id) => order.indexOf(id)));
   const people = config.kind === "direct" ? [identity, SELF] : Object.keys(PEOPLE);
   const body = {
@@ -152,7 +186,10 @@ async function askJev({ name, payload }) {
   try {
     const response = await fetch("judge", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const { probability } = await response.json();
+    const { probability, choice, confidence } = await response.json();
+    if (name === "effect") return [choice, `Jev, confidence ${confidence.toFixed(2)}`];
+    // A reaction in place of a needed reply is the costlier mistake, so minimal needs a clear yes.
+    if (name === "response") return [probability >= 0.7 ? "minimal" : "full", `Jev, probability of minimal ${probability.toFixed(2)}`];
     return [probability >= 0.5, `Jev, probability ${probability.toFixed(2)}`];
   } catch (error) {
     return [null, `Jev could not be reached: ${error.message}`];
@@ -224,13 +261,18 @@ function readConfig() {
     quiet_window: capabilities.includes("typing") ? timers.quiet_window : timers.extended_quiet_window,
     incomplete_turn_timeout: timers.incomplete_turn_timeout,
     hard_cap: timers.hard_cap,
+    acknowledgement_timeout: timers.acknowledgement_timeout,
     backstop: $("backstop").value,
+    history_limit: 50,
   };
 }
 
 function reset() {
   clearTimeout(deadlineTimer);
-  clearTimeout(agentTimer);
+  clearTimeout(work?.timer);
+  sideTimers.forEach(clearTimeout);
+  sideTimers = new Set();
+  work = null;
   clearTimeout(typingTimer);
   generation += 1;
   messages = new Map();
@@ -270,23 +312,26 @@ function schedule() {
 function apply(output) {
   last = output.kind;
   if (output.kind === "notification") {
-    busy?.notified.push(output.ids[0]);
-    log("notification", `agent told about ${quote(output.ids[0])}`);
+    if (output.about === "acknowledge") {
+      timeline.push({ decision: "notification", marker: "agent silent too long, told to acknowledge" });
+      log("notification", "acknowledge: the agent has said nothing since the hand-over");
+      if (work) say(STARTED_REPLY, work.requester);
+    } else {
+      log("notification", `agent told that ${quote(output.ids[0])} was ${output.about === "edit" ? "edited" : "deleted"}`);
+    }
     return;
   }
-  const held = output.kind === "wait" && engine.waiting();
+  const handedOver = output.kind === "dispatch" || output.kind === "prompt";
+  const waiting = output.kind === "wait" && engine.waiting();
+  const how = [output.effect && `mid-work as ${output.effect}`, output.response === "minimal" && "a reaction is enough"].filter(Boolean).join(", ");
   const marker =
-    held === "incomplete"
+    waiting === "incomplete"
       ? `looks unfinished, waiting up to ${config.incomplete_turn_timeout / 1000} s for the rest`
-      : held === "agent"
-        ? "held until the agent is done"
-        : MARKERS[output.kind];
+      : MARKERS[output.kind] + (how && `, ${how}`);
   timeline.push({ decision: output.kind, marker });
-  log(output.kind, output.ids.length ? `turn handed over: ${output.ids.map(quote).join(", ")}` : DECISIONS[output.kind]);
-  if (output.ids.length) {
-    busy = { kind: output.kind, ids: output.ids, notified: [] };
-    agentTimer = setTimeout(finishAgent, Number($("agent-delay").value) * 1000);
-  }
+  const history = output.history?.length ? `, with ${output.history.length} earlier ${output.history.length === 1 ? "message" : "messages"} as history` : "";
+  log(output.kind, handedOver ? `turn handed over${how && ` (${how})`}: ${output.ids.map(quote).join(", ")}${history}` : DECISIONS[output.kind]);
+  if (handedOver) handOver(output);
 }
 
 function post(sender, text, mentions, replyTo) {
@@ -297,24 +342,73 @@ function post(sender, text, mentions, replyTo) {
   return message;
 }
 
-// The stand-in agent: waits, posts a pre-written reply, then reports agent_done.
-function finishAgent() {
-  const turn = live(busy.ids);
-  // Only a follow-up from someone already in the turn is folded in; anyone else waits for the next turn.
-  const senders = new Set(turn.map((m) => m.sender));
-  const notified = live([...new Set(busy.notified)].filter((id) => !busy.ids.includes(id)));
-  const folded = $("fold").checked ? notified.filter((m) => senders.has(m.sender)) : [];
-  const requester = (turn.findLast((m) => m.mentions.includes(SELF)) ?? turn.at(-1))?.sender;
-  const asked = [...turn, ...folded].map((m) => strip(m.text)).join(" ");
-  let text = busy.kind === "prompt" ? PROMPT_REPLY : (REPLIES.find(([pattern]) => pattern.test(asked))?.[1] ?? DEFAULT_REPLY);
-  if (folded.length) text += " I have taken your follow-up into account.";
+function say(text, requester) {
   const mentions = config.kind === "group" && requester ? [requester] : [];
-  if (mentions.length) text = `@${PEOPLE[requester].name} ${text}`;
-  busy = null;
-  const reply = post(SELF, text, mentions, "");
+  const reply = post(SELF, mentions.length ? `@${PEOPLE[requester].name} ${text}` : text, mentions, "");
   feed(["message", reply.id, SELF, mentions.join(","), ""], "Nice replied");
-  const handled = folded.map((m) => m.id);
-  feed(["agent_done", handled.join(",")], handled.length ? `agent_done, already handled: ${handled.map(quote).join(", ")}` : "agent_done");
+}
+
+// The minimal sign: a reaction where the platform has them, a brief reply where it does not.
+function acknowledge(message, requester) {
+  if (!config.capabilities.includes("reactions")) return say("Noted.", requester);
+  message.reactions += 1;
+  feed(["reaction", SELF, message.id], `Nice reacted to ${quote(message.id)}`);
+}
+
+function done() {
+  clearTimeout(work?.timer);
+  work = null;
+  busy = null;
+  feed(["agent_done"], "agent_done");
+}
+
+// Something the agent does alongside its work, a moment after a mid-work turn arrives.
+function aside(run) {
+  const timer = setTimeout(() => {
+    sideTimers.delete(timer);
+    run();
+  }, 1000);
+  sideTimers.add(timer);
+}
+
+// The stand-in agent. It answers from pre-written replies, takes a while over long tasks,
+// and treats a mid-work turn as its effect says.
+function handOver(output) {
+  const turn = live(output.ids);
+  const requester = (turn.findLast((m) => m.mentions.includes(SELF)) ?? turn.at(-1))?.sender;
+  const asked = turn.map((m) => strip(m.text)).join(" ");
+  const replied = messages.get(turn.findLast((m) => m.replyTo)?.replyTo);
+  const pointed = replied ?? (POINTER.test(asked) ? live(output.history).findLast((m) => m.sender !== SELF) : null);
+  const answer =
+    REPLIES.find(([pattern]) => pattern.test(asked))?.[1] ??
+    (pointed && !pointed.deleted ? `Going by ${PEOPLE[pointed.sender].name}'s message, "${pointed.text}": I am on it.` : asked.includes("?") ? QUESTION_REPLY : DEFAULT_REPLY);
+  const minimal = output.response === "minimal";
+
+  if (output.effect) {
+    busy ??= { ids: [] };
+    busy.ids.push(...output.ids);
+    if (output.effect === "cancel") {
+      return aside(() => {
+        say(STOPPED_REPLY, requester);
+        done();
+      });
+    }
+    if (output.kind === "prompt") return aside(() => say(PROMPT_REPLY, requester));
+    if (output.effect === "change") return aside(() => say(CHANGED_REPLY, requester));
+    if (minimal) return aside(() => acknowledge(turn.at(-1), requester));
+    return aside(() => say(answer + (work ? STILL_WORKING : ""), requester));
+  }
+
+  busy = { ids: [...output.ids] };
+  const long = output.kind === "dispatch" && !minimal && LONG.test(asked);
+  const seconds = long ? Number($("long-task").value) : minimal ? 1 : Number($("agent-delay").value);
+  const finish = () => {
+    if (output.kind === "prompt") say(PROMPT_REPLY, requester);
+    else if (minimal) acknowledge(turn.at(-1), requester);
+    else say(long ? FINISHED_REPLY : answer, requester);
+    done();
+  };
+  work = { requester, timer: setTimeout(finish, seconds * 1000) };
 }
 
 function stopTyping() {
@@ -429,14 +523,14 @@ function render() {
         }),
         action("👍", () => {
           message.reactions += 1;
-          feed(["reaction", identity], `${PEOPLE[identity].name} reacted to ${quote(id)}`);
+          feed(["reaction", identity, id], `${PEOPLE[identity].name} reacted to ${quote(id)}`);
         }),
       );
     }
     content.push(meta);
     return row(message.sender, content);
   });
-  if (busy) {
+  if (work) {
     const dots = element("div", "bubble dots");
     dots.append(element("span", ""), element("span", ""), element("span", ""));
     rows.push(row(SELF, [dots]));
@@ -458,10 +552,11 @@ function frame() {
   const until = engine.waitingUntil();
   $("tag").className = `tag ${last}`;
   $("tag").textContent = last;
-  $("note").textContent = busy && waiting === "none" ? "the agent is working" : NOTES[waiting];
+  $("note").textContent = work && waiting === "none" ? "the agent is working" : NOTES[waiting];
   timer("quiet", waiting === "quiet" ? until : null, config.quiet_window, time);
   timer("incomplete", waiting === "incomplete" ? until : null, config.incomplete_turn_timeout, time);
   timer("cap", engine.hardCap(), config.hard_cap, time);
+  timer("ack", engine.acknowledgeAt(), config.acknowledgement_timeout, time);
   requestAnimationFrame(frame);
 }
 

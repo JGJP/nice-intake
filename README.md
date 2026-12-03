@@ -21,7 +21,7 @@ The reference intake for [NICE](https://github.com/JGJP/nice-protocol), a protoc
 cargo test
 ```
 
-The first run downloads the scenarios for the pinned commit into `target/spec/`. To test against a newer spec, put its commit hash in `SPEC_COMMIT`.
+The first run downloads the scenarios for the pinned commit into `target/spec/`. To test against a newer spec, put its commit hash in `SPEC_COMMIT`. To test against a local checkout of nice-protocol, set `NICE_SCENARIOS` to its `conformance/scenarios` directory.
 
 ## Running the playground
 
@@ -31,7 +31,7 @@ scripts/build_playground.sh
 TYPESAFE_API_KEY=... node server/server.mjs   # then open http://localhost:8000
 ```
 
-The agent's replies are pre-written. The three judgements (addressed, complete, loop) are put to Jev, a small decision model, as yes/no questions; the questions are in `server/server.mjs`. Without `TYPESAFE_API_KEY`, or on a plain static host, the page falls back to simple coded rules in `playground/app.js`. Either way you can force any answer, or a failure, in the page.
+The agent is a stand-in: its replies are pre-written, and asking it to migrate, rebuild, export, analyse or audit something starts a long task that you can question, change or cancel while it runs. The five judgements (addressed, complete, loop, effect, response) are put to Jev, a small decision model; the questions are in `server/server.mjs`. Without `TYPESAFE_API_KEY`, or on a plain static host, the page falls back to simple coded rules in `playground/app.js`. Either way you can force any answer, or a failure, in the page.
 
 ## Deployment
 

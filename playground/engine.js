@@ -22,8 +22,10 @@ async function loadEngine(url, judge) {
       .split("\n")
       .filter(Boolean)
       .map((line) => {
-        const [kind, ids = ""] = line.split(SEP);
-        return { kind, ids: ids.split(",").filter(Boolean) };
+        const [kind, ...rest] = line.split(SEP);
+        const ids = (list = "") => list.split(",").filter(Boolean);
+        if (kind === "notification") return { kind, about: rest[0], ids: ids(rest[1]) };
+        return { kind, ids: ids(rest[0]), effect: rest[1] || null, response: rest[2] || null, history: ids(rest[3]) };
       });
   const time = (value) => (value < 0 ? null : value);
 
@@ -35,7 +37,8 @@ async function loadEngine(url, judge) {
     restore: () => wasm.restore(),
     nextDeadline: () => time(wasm.next_deadline()),
     hardCap: () => time(wasm.hard_cap()),
-    waiting: () => ["none", "agent", "quiet", "typing", "incomplete"][wasm.waiting()],
+    acknowledgeAt: () => time(wasm.acknowledge_at()),
+    waiting: () => ["none", "", "quiet", "typing", "incomplete"][wasm.waiting()],
     waitingUntil: () => time(wasm.waiting_until()),
   };
 }

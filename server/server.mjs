@@ -15,9 +15,10 @@ const TYPES = {
 };
 const PER_MINUTE = 60;
 
-// Each judgement is one yes/no question over the conversation. Paths in backticks point into the state.
+// Each judgement is one narrow question over the conversation. Paths in backticks point into the state.
 const QUESTIONS = {
   addressed: {
+    type: "noul",
     instructions: "Is `message` addressed to the AI agent named in `agent`, meaning its sender expects that agent to respond?",
     criteria: {
       true: "The sender is talking to the agent: the message names the agent, continues an exchange with it, follows up on what the agent is doing in `agent_is_working_on`, or asks for something only the agent was handling.",
@@ -25,6 +26,7 @@ const QUESTIONS = {
     },
   },
   complete: {
+    type: "noul",
     instructions: "Has the sender in `open_turn` finished saying what they want from the agent named in `agent`, so that the agent can act on it now?",
     criteria: {
       true: "The turn reads as a finished request, question or statement that can be answered as it stands.",
@@ -32,10 +34,28 @@ const QUESTIONS = {
     },
   },
   loop: {
+    type: "noul",
     instructions: "Would a reply from the agent named in `agent` to `open_turn` only continue a pointless back-and-forth between AI agents?",
     criteria: {
       true: "`open_turn` comes from another agent and only acknowledges, thanks or repeats what was already said in `earlier_messages`, with no new request or information.",
       false: "`open_turn` carries a new request, question or information for the agent to act on.",
+    },
+  },
+  effect: {
+    type: "choice",
+    instructions: "The agent named in `agent` is busy with the work requested in `agent_is_working_on`. How does `open_turn` bear on that work?",
+    criteria: {
+      separate: "It is another matter: a different question or a remark that leaves the work in progress as it is.",
+      change: "It alters the work in progress: it narrows, extends, corrects or redirects what the agent was asked to do.",
+      cancel: "It calls the work in progress off: the sender wants the agent to stop.",
+    },
+  },
+  response: {
+    type: "noul",
+    instructions: "Is a sign that `open_turn` was seen, such as an emoji reaction, all the response it calls for from the agent named in `agent`?",
+    criteria: {
+      true: "The turn only thanks, agrees, acknowledges or signs off, and asks for nothing.",
+      false: "The turn asks a question, makes a request or says something that needs an answer in words.",
     },
   },
 };
@@ -67,11 +87,12 @@ async function judge(body) {
   const response = await fetch("https://api.typesafe.ai/v1/systemone", {
     method: "POST",
     headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" },
-    body: JSON.stringify({ model: "jev-latest", state: state(body), questions: { answer: { type: "noul", ...question } } }),
+    body: JSON.stringify({ model: "jev-latest", state: state(body), questions: { answer: question } }),
     signal: AbortSignal.timeout(5000),
   });
   if (!response.ok) return [502, { error: `Jev answered ${response.status}` }];
-  return [200, { probability: (await response.json()).answers.answer.noul }];
+  const { answer } = (await response.json()).answers;
+  return [200, answer.type === "choice" ? { choice: answer.choice, confidence: answer.confidence } : { probability: answer.noul }];
 }
 
 const windows = new Map();

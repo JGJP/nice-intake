@@ -5,8 +5,8 @@
 //! call that returns a length. Fields are separated by U+001F and lists by commas.
 
 use nice_intake::{
-    Capability, Config, Conversation, ConversationKind, Event, Judge, Message, Output, Time,
-    Timers, Waiting,
+    Capability, Config, Conversation, ConversationKind, Effect, Event, Judge, Message,
+    Notification, Output, Response, Time, Timers, Waiting,
 };
 use std::cell::RefCell;
 
@@ -14,8 +14,10 @@ const SEP: char = '\u{1f}';
 
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
-    /// Asks the page for judgement 0 (addressed), 1 (complete) or 2 (loop).
-    /// Returns 1 for yes, 0 for no and anything else for a failure.
+    /// Asks the page for judgement 0 (addressed), 1 (complete), 2 (loop), 3 (effect)
+    /// or 4 (response). The first three return 1 for yes and 0 for no. Effect returns
+    /// 0 separate, 1 change, 2 cancel. Response returns 0 full, 1 minimal. Anything
+    /// else is a failure.
     fn judge(kind: u32, ptr: *const u8, len: usize) -> i32;
 }
 
@@ -50,6 +52,23 @@ impl Judge for Page {
     fn is_loop(&mut self, turn: &[Message]) -> Option<bool> {
         ask(2, ids(turn))
     }
+    fn effect(&mut self, turn: &[Message], work: &[Message]) -> Option<Effect> {
+        let payload = format!("{}{SEP}{}", ids(turn), ids(work));
+        match unsafe { judge(3, payload.as_ptr(), payload.len()) } {
+            0 => Some(Effect::Separate),
+            1 => Some(Effect::Change),
+            2 => Some(Effect::Cancel),
+            _ => None,
+        }
+    }
+    fn response(&mut self, turn: &[Message]) -> Option<Response> {
+        let payload = ids(turn);
+        match unsafe { judge(4, payload.as_ptr(), payload.len()) } {
+            0 => Some(Response::Full),
+            1 => Some(Response::Minimal),
+            _ => None,
+        }
+    }
 }
 
 fn list(text: &str) -> Vec<String> {
@@ -70,6 +89,18 @@ fn output(text: String) -> usize {
     })
 }
 
+fn name(effect: &Option<Effect>) -> &'static str {
+    match effect {
+        None => "",
+        Some(Effect::Separate) => "separate",
+        Some(Effect::Change) => "change",
+        Some(Effect::Cancel) => "cancel",
+    }
+}
+
+/// Runs a call and encodes its outputs one per line: `wait`, `ignore`,
+/// `dispatch` or `prompt` with turn ids, effect, response and history ids, and
+/// `notification` with its kind and the message id it is about.
 fn run(f: impl FnOnce(&mut Conversation) -> Vec<Output>) -> usize {
     let outputs = CONVERSATION.with_borrow_mut(|c| c.as_mut().map(f).unwrap_or_default());
     let lines: Vec<String> = outputs
@@ -77,9 +108,42 @@ fn run(f: impl FnOnce(&mut Conversation) -> Vec<Output>) -> usize {
         .map(|o| match o {
             Output::Wait => "wait".to_owned(),
             Output::Ignore => "ignore".to_owned(),
-            Output::Dispatch(turn) => format!("dispatch{SEP}{}", ids(turn)),
-            Output::Prompt(turn) => format!("prompt{SEP}{}", ids(turn)),
-            Output::Notification(id) => format!("notification{SEP}{id}"),
+            Output::Dispatch {
+                turn,
+                effect,
+                response,
+                history,
+            } => {
+                let response = match response {
+                    Response::Full => "full",
+                    Response::Minimal => "minimal",
+                };
+                format!(
+                    "dispatch{SEP}{}{SEP}{}{SEP}{response}{SEP}{}",
+                    ids(turn),
+                    name(effect),
+                    ids(history)
+                )
+            }
+            Output::Prompt {
+                turn,
+                effect,
+                history,
+            } => format!(
+                "prompt{SEP}{}{SEP}{}{SEP}{SEP}{}",
+                ids(turn),
+                name(effect),
+                ids(history)
+            ),
+            Output::Notification(Notification::Edit(id)) => {
+                format!("notification{SEP}edit{SEP}{id}")
+            }
+            Output::Notification(Notification::Delete(id)) => {
+                format!("notification{SEP}delete{SEP}{id}")
+            }
+            Output::Notification(Notification::Acknowledge) => {
+                format!("notification{SEP}acknowledge")
+            }
         })
         .collect();
     output(lines.join("\n"))
@@ -105,10 +169,8 @@ fn parse_event(text: &str) -> Event {
             mentions: Some(list(&field(3))),
         },
         "delete" => Event::Delete { target: field(1) },
-        "agent_done" => Event::AgentDone {
-            handled: list(&field(1)),
-        },
-        _ => Event::Reaction,
+        "agent_done" => Event::AgentDone,
+        _ => Event::Reaction { sender: field(1) },
     }
 }
 
@@ -162,8 +224,10 @@ pub extern "C" fn reset(len: usize) {
             quiet_window: ms("quiet_window"),
             incomplete_turn_timeout: ms("incomplete_turn_timeout"),
             hard_cap: ms("hard_cap"),
+            acknowledgement_timeout: Some(ms("acknowledgement_timeout")).filter(|&t| t > 0),
         },
         backstop: get("backstop").parse().ok(),
+        history_limit: get("history_limit").parse().unwrap_or(50),
     };
     CONVERSATION.set(Some(Conversation::new(config)));
 }
@@ -203,19 +267,24 @@ pub extern "C" fn next_deadline() -> f64 {
     read(Conversation::next_deadline)
 }
 
+/// When a silent busy agent will be told to acknowledge, or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn acknowledge_at() -> f64 {
+    read(Conversation::acknowledgement_deadline)
+}
+
 /// When the open turn's hard cap lapses, or -1.
 #[unsafe(no_mangle)]
 pub extern "C" fn hard_cap() -> f64 {
     read(Conversation::hard_cap)
 }
 
-/// What the open turn waits on: 0 nothing, 1 the agent, 2 the quiet window,
-/// 3 typing to end, 4 the incomplete-turn timeout.
+/// What the open turn waits on: 0 nothing, 2 the quiet window, 3 typing to end,
+/// 4 the incomplete-turn timeout.
 #[unsafe(no_mangle)]
 pub extern "C" fn waiting() -> u32 {
     CONVERSATION.with_borrow(|c| match c.as_ref().and_then(Conversation::waiting) {
         None => 0,
-        Some(Waiting::AgentDone) => 1,
         Some(Waiting::QuietWindow(_)) => 2,
         Some(Waiting::TypingToEnd) => 3,
         Some(Waiting::IncompleteTurnTimeout(_)) => 4,

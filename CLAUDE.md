@@ -20,6 +20,7 @@ The reference intake for the NICE protocol and its browser playground. The spec,
 - The page must run the reference intake unchanged. Put behaviour in `src/lib.rs`, never in `playground/engine/` or the JavaScript.
 - The Jev questions in `server/server.mjs`, and the fallback rules and the agent's replies in `playground/app.js`, are stand-ins, not part of the protocol.
 - The intake asks judgements synchronously and Jev is a network call, so the page rehearses each intake call on a snapshot to learn which judgements it needs (`settle` in `app.js`). Keep every engine call inside `enqueue`.
+- The stand-in agent is `handOver` in `app.js`. It must only do what section 10 of the spec tells an agent to do.
 - Never put the TypeSafe API key in the repo or the page. It is the `TYPESAFE_API_KEY` variable of the `playground` service on Railway.
 - The styling follows the Carbon Design System's tokens, written by hand in `playground/style.css`.
 - Railway (project `nice-intake`, service `playground`) builds the `Dockerfile` and redeploys on every push to `main`. The site is https://playground-production-34040b7a.up.railway.app.
