@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use nice_intake::{
-    Capability, Config, Conversation, ConversationKind, Event, Judge, Message, Output, Time, Timers,
+    Capability, Config, Conversation, ConversationKind, Effect, Event, Judge, Message,
+    Notification, Output, Response, Time, Timers,
 };
 use serde::Deserialize;
 
@@ -21,6 +22,7 @@ struct Scenario {
     capabilities: Vec<String>,
     timers: ScenarioTimers,
     backstop: Option<u32>,
+    history_limit: Option<usize>,
     events: Vec<ScenarioEvent>,
     #[serde(default)]
     judgements: VecDeque<Stub>,
@@ -40,6 +42,7 @@ struct ScenarioTimers {
     extended_quiet_window: Option<Time>,
     incomplete_turn_timeout: Time,
     hard_cap: Time,
+    acknowledgement_timeout: Option<Time>,
 }
 
 #[derive(Deserialize)]
@@ -52,8 +55,6 @@ struct ScenarioEvent {
     mentions: Option<Vec<String>>,
     reply_to: Option<String>,
     target: Option<String>,
-    #[serde(default)]
-    handled: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -67,7 +68,11 @@ struct Expected {
     at: Time,
     decision: Option<String>,
     turn: Option<Vec<String>>,
+    effect: Option<String>,
+    response: Option<String>,
+    history: Option<Vec<String>>,
     notification: Option<String>,
+    target: Option<String>,
 }
 
 struct Stubs {
@@ -77,9 +82,14 @@ struct Stubs {
 
 impl Stubs {
     fn answer(&mut self, judgement: &str, yes: &str) -> Option<bool> {
+        self.next(judgement).map(|answer| answer == yes)
+    }
+
+    /// The stubbed answer to `judgement`, or `None` if it is stubbed to fail.
+    fn next(&mut self, judgement: &str) -> Option<String> {
         match self.remaining.pop_front() {
             Some(stub) if stub.judgement == judgement => {
-                (stub.answer != "fail").then(|| stub.answer == yes)
+                (stub.answer != "fail").then_some(stub.answer)
             }
             Some(stub) => {
                 self.errors.push(format!(
@@ -106,6 +116,26 @@ impl Judge for Stubs {
     }
     fn is_loop(&mut self, _: &[Message]) -> Option<bool> {
         self.answer("loop", "loop")
+    }
+    // Scenarios stub the response judgement only where it matters. Unstubbed, it answers full.
+    fn response(&mut self, _: &[Message]) -> Option<Response> {
+        let stubbed = |stub: &Stub| stub.judgement == "response";
+        if !self.remaining.front().is_some_and(stubbed) {
+            return Some(Response::Full);
+        }
+        self.next("response").map(|answer| match answer.as_str() {
+            "full" => Response::Full,
+            "minimal" => Response::Minimal,
+            other => panic!("unknown response {other}"),
+        })
+    }
+    fn effect(&mut self, _: &[Message], _: &[Message]) -> Option<Effect> {
+        self.next("effect").map(|answer| match answer.as_str() {
+            "separate" => Effect::Separate,
+            "change" => Effect::Change,
+            "cancel" => Effect::Cancel,
+            other => panic!("unknown effect {other}"),
+        })
     }
 }
 
@@ -143,35 +173,77 @@ fn event(e: ScenarioEvent) -> Event {
         "delete" => Event::Delete {
             target: e.target.expect("a delete has a target"),
         },
-        "reaction" => Event::Reaction,
-        "agent_done" => Event::AgentDone { handled: e.handled },
+        "reaction" => Event::Reaction { sender },
+        "agent_done" => Event::AgentDone,
         other => panic!("unknown event type {other}"),
     }
 }
 
-fn describe(at: Time, output: &Output) -> String {
+/// The output as the scenario would list it, and the ids of the history it carries.
+fn describe(at: Time, output: &Output) -> (String, Vec<String>) {
     let ids = |turn: &[Message]| {
         turn.iter()
             .map(|m| m.id.as_str())
             .collect::<Vec<_>>()
             .join(", ")
     };
-    match output {
+    let mid_work = |effect: &Option<Effect>| match effect {
+        None => "",
+        Some(Effect::Separate) => " separate",
+        Some(Effect::Change) => " change",
+        Some(Effect::Cancel) => " cancel",
+    };
+    let text = match output {
         Output::Wait => format!("{at} wait"),
         Output::Ignore => format!("{at} ignore"),
-        Output::Dispatch(turn) => format!("{at} dispatch [{}]", ids(turn)),
-        Output::Prompt(turn) => format!("{at} prompt [{}]", ids(turn)),
-        Output::Notification(id) => format!("{at} notification {id}"),
-    }
+        Output::Dispatch {
+            turn,
+            effect,
+            response,
+            ..
+        } => {
+            let minimal = match response {
+                Response::Minimal => " minimal",
+                Response::Full => "",
+            };
+            format!("{at} dispatch [{}]{}{minimal}", ids(turn), mid_work(effect))
+        }
+        Output::Prompt { turn, effect, .. } => {
+            format!("{at} prompt [{}]{}", ids(turn), mid_work(effect))
+        }
+        Output::Notification(Notification::Edit(id)) => format!("{at} notification edit {id}"),
+        Output::Notification(Notification::Delete(id)) => format!("{at} notification delete {id}"),
+        Output::Notification(Notification::Acknowledge) => format!("{at} notification acknowledge"),
+    };
+    let history = match output {
+        Output::Dispatch { history, .. } | Output::Prompt { history, .. } => {
+            history.iter().map(|m| m.id.clone()).collect()
+        }
+        _ => Vec::new(),
+    };
+    (text, history)
 }
 
 fn describe_expected(e: &Expected) -> String {
     match (&e.decision, &e.notification) {
         (Some(decision), _) => match &e.turn {
-            Some(turn) => format!("{} {decision} [{}]", e.at, turn.join(", ")),
+            Some(turn) => {
+                let effect = e.effect.iter().map(|effect| format!(" {effect}"));
+                let minimal = e.response.iter().filter(|r| *r == "minimal");
+                format!(
+                    "{} {decision} [{}]{}{}",
+                    e.at,
+                    turn.join(", "),
+                    effect.collect::<String>(),
+                    minimal.map(|_| " minimal").collect::<String>()
+                )
+            }
             None => format!("{} {decision}", e.at),
         },
-        (None, Some(id)) => format!("{} notification {id}", e.at),
+        (None, Some(kind)) => match &e.target {
+            Some(target) => format!("{} notification {kind} {target}", e.at),
+            None => format!("{} notification {kind}", e.at),
+        },
         (None, None) => panic!("expected output with neither decision nor notification"),
     }
 }
@@ -206,9 +278,11 @@ fn run(scenario: Scenario) -> Result<(), String> {
                 .ok_or("the scenario lacks the quiet window its capabilities call for")?,
             incomplete_turn_timeout: scenario.timers.incomplete_turn_timeout,
             hard_cap: scenario.timers.hard_cap,
+            acknowledgement_timeout: scenario.timers.acknowledgement_timeout,
         },
         capabilities,
         backstop: scenario.backstop,
+        history_limit: scenario.history_limit.unwrap_or(50),
     });
     let mut stubs = Stubs {
         remaining: scenario.judgements,
@@ -244,13 +318,27 @@ fn run(scenario: Scenario) -> Result<(), String> {
     }
 
     let expected: Vec<_> = scenario.expect.iter().map(describe_expected).collect();
+    let described: Vec<_> = actual.iter().map(|(text, _)| text.clone()).collect();
     let mut errors = stubs.errors;
-    if actual != expected {
+    if described != expected {
         errors.push(format!(
             "expected:\n    {}\n  actual:\n    {}",
             expected.join("\n    "),
-            actual.join("\n    ")
+            described.join("\n    ")
         ));
+    } else {
+        // A history is only checked where the scenario lists one.
+        for ((text, history), e) in actual.iter().zip(&scenario.expect) {
+            if let Some(wanted) = &e.history
+                && wanted != history
+            {
+                errors.push(format!(
+                    "{text}: expected history [{}], actual [{}]",
+                    wanted.join(", "),
+                    history.join(", ")
+                ));
+            }
+        }
     }
     if !stubs.remaining.is_empty() {
         errors.push(format!(
@@ -268,7 +356,11 @@ fn run(scenario: Scenario) -> Result<(), String> {
     }
 }
 
+/// `NICE_SCENARIOS` points the run at a local checkout's `conformance/scenarios` instead.
 fn scenario_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("NICE_SCENARIOS") {
+        return dir.into();
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let commit = fs::read_to_string(root.join("SPEC_COMMIT")).unwrap();
     let dir = root
