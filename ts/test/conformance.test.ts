@@ -203,6 +203,8 @@ for (const file of readdirSync(dir).sort()) {
   const scenario: Scenario = parse(readFileSync(join(dir, file), 'utf8'))
   // This intake implements no extensions, so their scenarios do not apply (NICE-EXT-001).
   if (scenario.extensions?.length) continue
+  // Nor does it offer the backfill capability, so scenarios that need it do not apply (NICE-CONF-003).
+  if ((scenario.capabilities as string[]).includes('backfill')) continue
   test(scenario.id, async () => {
     const errors = await run(scenario)
     assert.ok(!errors.length, errors.join('\n  '))

@@ -33,6 +33,7 @@ struct Scenario {
 struct Extensions {
     #[serde(default)]
     extensions: Vec<String>,
+    capabilities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -440,6 +441,10 @@ fn scenarios() {
         let header: Extensions = serde_yaml_ng::from_str(&text)
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         if !header.extensions.is_empty() {
+            continue;
+        }
+        // Nor does it offer the backfill capability, so scenarios that need it do not apply (NICE-CONF-003).
+        if header.capabilities.iter().any(|c| c == "backfill") {
             continue;
         }
         let scenario: Scenario = serde_yaml_ng::from_str(&text)
