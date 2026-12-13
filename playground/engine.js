@@ -24,8 +24,8 @@ async function loadEngine(url, judge) {
       .map((line) => {
         const [kind, ...rest] = line.split(SEP);
         const ids = (list = "") => list.split(",").filter(Boolean);
-        if (kind === "notification") return { kind, about: rest[0], ids: ids(rest[1]) };
-        return { kind, ids: ids(rest[0]), effect: rest[1] || null, response: rest[2] || null, history: ids(rest[3]) };
+        if (kind === "notification") return { kind, about: rest[0], ids: ids(rest[1]), by: rest[2] || null };
+        return { kind, ids: ids(rest[0]), effect: rest[1] || null, response: rest[2] || null, history: ids(rest[3]), recipient: rest[4] || null };
       });
   const time = (value) => (value < 0 ? null : value);
 

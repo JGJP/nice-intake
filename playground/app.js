@@ -316,6 +316,8 @@ function apply(output) {
       timeline.push({ decision: "notification", marker: "agent silent too long, told to acknowledge" });
       log("notification", "acknowledge: the agent has said nothing since the hand-over");
       if (work) say(STARTED_REPLY, work.requester);
+    } else if (output.about === "claimed") {
+      log("notification", `agent told that ${PEOPLE[output.by]?.name ?? output.by} has taken ${quote(output.ids[0])}`);
     } else {
       log("notification", `agent told that ${quote(output.ids[0])} was ${output.about === "edit" ? "edited" : "deleted"}`);
     }
@@ -323,7 +325,13 @@ function apply(output) {
   }
   const handedOver = output.kind === "dispatch" || output.kind === "prompt";
   const waiting = output.kind === "wait" && engine.waiting();
-  const how = [output.effect && `mid-work as ${output.effect}`, output.response === "minimal" && "a reaction is enough"].filter(Boolean).join(", ");
+  const how = [
+    output.effect && `mid-work as ${output.effect}`,
+    output.response === "minimal" && "a reaction is enough",
+    output.recipient && `recipient ${output.recipient}`,
+  ]
+    .filter(Boolean)
+    .join(", ");
   const marker =
     waiting === "incomplete"
       ? `looks unfinished, waiting up to ${config.incomplete_turn_timeout / 1000} s for the rest`
@@ -478,7 +486,7 @@ function element(tag, className, text) {
 function row(sender, content) {
   const person = PEOPLE[sender];
   const node = element("div", `message ${person.kind}${sender === SELF ? " self" : ""}`);
-  const avatar = element("div", `avatar ${person.kind}`, person.kind === "agent" ? "AI" : person.name[0]);
+  const avatar = element("div", `avatar ${person.kind}`, person.name[0]);
   if (person.colour) avatar.style.background = person.colour;
   const body = element("div", "body");
   body.append(element("div", "name", `${person.name} · ${person.kind}`), ...content);

@@ -5,8 +5,8 @@
 //! call that returns a length. Fields are separated by U+001F and lists by commas.
 
 use nice_intake::{
-    Capability, Config, Conversation, ConversationKind, Effect, Event, Judge, Message,
-    Notification, Output, Response, Time, Timers, Waiting,
+    Addressed, Capability, Config, Conversation, ConversationKind, Effect, Event, Judge, Message,
+    Notification, Output, Recipient, Response, Time, Timers, Waiting,
 };
 use std::cell::RefCell;
 
@@ -15,9 +15,9 @@ const SEP: char = '\u{1f}';
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
     /// Asks the page for judgement 0 (addressed), 1 (complete), 2 (loop), 3 (effect)
-    /// or 4 (response). The first three return 1 for yes and 0 for no. Effect returns
-    /// 0 separate, 1 change, 2 cancel. Response returns 0 full, 1 minimal. Anything
-    /// else is a failure.
+    /// or 4 (response). The first three return 1 for yes and 0 for no, and addressed
+    /// may also return 2 for unclear. Effect returns 0 separate, 1 change, 2 cancel.
+    /// Response returns 0 full, 1 minimal. Anything else is a failure.
     fn judge(kind: u32, ptr: *const u8, len: usize) -> i32;
 }
 
@@ -43,8 +43,14 @@ fn ids(messages: &[Message]) -> String {
 }
 
 impl Judge for Page {
-    fn addressed(&mut self, message: &Message, turn: &[Message]) -> Option<bool> {
-        ask(0, format!("{}{SEP}{}", message.id, ids(turn)))
+    fn addressed(&mut self, message: &Message, turn: &[Message]) -> Option<Addressed> {
+        let payload = format!("{}{SEP}{}", message.id, ids(turn));
+        match unsafe { judge(0, payload.as_ptr(), payload.len()) } {
+            1 => Some(Addressed::Yes),
+            0 => Some(Addressed::No),
+            2 => Some(Addressed::Unclear),
+            _ => None,
+        }
     }
     fn complete(&mut self, turn: &[Message]) -> Option<bool> {
         ask(1, ids(turn))
@@ -98,9 +104,18 @@ fn name(effect: &Option<Effect>) -> &'static str {
     }
 }
 
+fn doubt(recipient: &Option<Recipient>) -> &'static str {
+    match recipient {
+        None => "",
+        Some(Recipient::Presumed) => "presumed",
+        Some(Recipient::Unknown) => "unknown",
+    }
+}
+
 /// Runs a call and encodes its outputs one per line: `wait`, `ignore`,
-/// `dispatch` or `prompt` with turn ids, effect, response and history ids, and
-/// `notification` with its kind and the message id it is about.
+/// `dispatch` or `prompt` with turn ids, effect, response, history ids and
+/// recipient, and `notification` with its kind, the message id it is about and,
+/// for `claimed`, the agent that took it.
 fn run(f: impl FnOnce(&mut Conversation) -> Vec<Output>) -> usize {
     let outputs = CONVERSATION.with_borrow_mut(|c| c.as_mut().map(f).unwrap_or_default());
     let lines: Vec<String> = outputs
@@ -112,6 +127,7 @@ fn run(f: impl FnOnce(&mut Conversation) -> Vec<Output>) -> usize {
                 turn,
                 effect,
                 response,
+                recipient,
                 history,
             } => {
                 let response = match response {
@@ -119,27 +135,33 @@ fn run(f: impl FnOnce(&mut Conversation) -> Vec<Output>) -> usize {
                     Response::Minimal => "minimal",
                 };
                 format!(
-                    "dispatch{SEP}{}{SEP}{}{SEP}{response}{SEP}{}",
+                    "dispatch{SEP}{}{SEP}{}{SEP}{response}{SEP}{}{SEP}{}",
                     ids(turn),
                     name(effect),
-                    ids(history)
+                    ids(history),
+                    doubt(recipient)
                 )
             }
             Output::Prompt {
                 turn,
                 effect,
+                recipient,
                 history,
             } => format!(
-                "prompt{SEP}{}{SEP}{}{SEP}{SEP}{}",
+                "prompt{SEP}{}{SEP}{}{SEP}{SEP}{}{SEP}{}",
                 ids(turn),
                 name(effect),
-                ids(history)
+                ids(history),
+                doubt(recipient)
             ),
             Output::Notification(Notification::Edit(id)) => {
                 format!("notification{SEP}edit{SEP}{id}")
             }
             Output::Notification(Notification::Delete(id)) => {
                 format!("notification{SEP}delete{SEP}{id}")
+            }
+            Output::Notification(Notification::Claimed { target, by }) => {
+                format!("notification{SEP}claimed{SEP}{target}{SEP}{by}")
             }
             Output::Notification(Notification::Acknowledge) => {
                 format!("notification{SEP}acknowledge")
@@ -170,6 +192,9 @@ fn parse_event(text: &str) -> Event {
         },
         "delete" => Event::Delete { target: field(1) },
         "agent_done" => Event::AgentDone,
+        "default_agent" => Event::DefaultAgent {
+            agent: Some(field(1)).filter(|id| !id.is_empty()),
+        },
         _ => Event::Reaction { sender: field(1) },
     }
 }
@@ -219,6 +244,7 @@ pub extern "C" fn reset(len: usize) {
         self_id: get("self").to_owned(),
         capabilities,
         agents: list(get("agents")).into_iter().collect(),
+        known_as: None,
         timers: Timers {
             typing_expiry: ms("typing_expiry"),
             quiet_window: ms("quiet_window"),
