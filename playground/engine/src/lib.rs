@@ -166,6 +166,7 @@ fn run(f: impl FnOnce(&mut Conversation) -> Vec<Output>) -> usize {
             Output::Notification(Notification::Acknowledge) => {
                 format!("notification{SEP}acknowledge")
             }
+            Output::Rescan => "rescan".to_owned(),
         })
         .collect();
     output(lines.join("\n"))
@@ -251,6 +252,8 @@ pub extern "C" fn reset(len: usize) {
             incomplete_turn_timeout: ms("incomplete_turn_timeout"),
             hard_cap: ms("hard_cap"),
             acknowledgement_timeout: Some(ms("acknowledgement_timeout")).filter(|&t| t > 0),
+            // The page offers no backfill.
+            rescan_interval: None,
         },
         backstop: get("backstop").parse().ok(),
         history_limit: get("history_limit").parse().unwrap_or(50),

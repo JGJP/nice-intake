@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use nice_intake::{
-    Addressed, Capability, Config, Conversation, ConversationKind, Effect, Event, Judge, Message,
-    Notification, Output, Recipient, Response, Time, Timers,
+    Addressed, Backfilled, Capability, Config, Conversation, ConversationKind, Effect, Event,
+    Judge, Message, Notification, Output, Recipient, Response, Time, Timers,
 };
 use serde::Deserialize;
 
@@ -33,7 +33,6 @@ struct Scenario {
 struct Extensions {
     #[serde(default)]
     extensions: Vec<String>,
-    capabilities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +49,7 @@ struct ScenarioTimers {
     incomplete_turn_timeout: Time,
     hard_cap: Time,
     acknowledgement_timeout: Option<Time>,
+    rescan_interval: Option<Time>,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +63,17 @@ struct ScenarioEvent {
     reply_to: Option<String>,
     target: Option<String>,
     agent: Option<String>,
+    messages: Option<Vec<BackfillMessage>>,
+}
+
+#[derive(Deserialize)]
+struct BackfillMessage {
+    id: String,
+    sender: String,
+    sent: i64,
+    text: Option<String>,
+    mentions: Option<Vec<String>>,
+    reply_to: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +94,7 @@ struct Expected {
     notification: Option<String>,
     target: Option<String>,
     by: Option<String>,
+    request: Option<String>,
 }
 
 struct Stubs {
@@ -163,6 +175,7 @@ fn capability(name: &str) -> Capability {
         "edits" => Capability::Edits,
         "reactions" => Capability::Reactions,
         "participant_kind" => Capability::ParticipantKind,
+        "backfill" => Capability::Backfill,
         other => panic!("unknown capability {other}"),
     }
 }
@@ -191,6 +204,23 @@ fn event(e: ScenarioEvent) -> Event {
         "reaction" => Event::Reaction { sender },
         "agent_done" => Event::AgentDone,
         "default_agent" => Event::DefaultAgent { agent: e.agent },
+        "backfill" => Event::Backfill {
+            messages: e
+                .messages
+                .expect("a backfill has messages")
+                .into_iter()
+                .map(|m| Backfilled {
+                    message: Message {
+                        id: m.id,
+                        sender: m.sender,
+                        text: m.text,
+                        mentions: m.mentions.unwrap_or_default(),
+                        reply_to: m.reply_to,
+                    },
+                    sent: m.sent,
+                })
+                .collect(),
+        },
         other => panic!("unknown event type {other}"),
     }
 }
@@ -254,6 +284,7 @@ fn describe(at: Time, output: &Output) -> (String, Vec<String>) {
             format!("{at} notification claimed {target} by {by}")
         }
         Output::Notification(Notification::Acknowledge) => format!("{at} notification acknowledge"),
+        Output::Rescan => format!("{at} request rescan"),
     };
     let history = match output {
         Output::Dispatch { history, .. } | Output::Prompt { history, .. } => {
@@ -265,6 +296,9 @@ fn describe(at: Time, output: &Output) -> (String, Vec<String>) {
 }
 
 fn describe_expected(e: &Expected) -> String {
+    if let Some(request) = &e.request {
+        return format!("{} request {request}", e.at);
+    }
     match (&e.decision, &e.notification) {
         (Some(decision), _) => match &e.turn {
             Some(turn) => {
@@ -328,6 +362,7 @@ fn run(scenario: Scenario) -> Result<(), String> {
             incomplete_turn_timeout: scenario.timers.incomplete_turn_timeout,
             hard_cap: scenario.timers.hard_cap,
             acknowledgement_timeout: scenario.timers.acknowledgement_timeout,
+            rescan_interval: scenario.timers.rescan_interval,
         },
         capabilities,
         backstop: scenario.backstop,
@@ -337,11 +372,18 @@ fn run(scenario: Scenario) -> Result<(), String> {
         remaining: scenario.judgements,
         errors: Vec::new(),
     };
-    let mut actual = Vec::new();
+    // The intake starts at 0.
+    let mut actual: Vec<_> = conversation
+        .start(0, None)
+        .iter()
+        .map(|o| describe(0, o))
+        .collect();
+    let mut last = 0;
 
     // An event at exactly a lapse time is processed before the lapse.
     for e in scenario.events {
         let at = e.at;
+        last = at;
         while let Some(deadline) = conversation.next_deadline().filter(|&d| d < at) {
             actual.extend(
                 conversation
@@ -357,7 +399,10 @@ fn run(scenario: Scenario) -> Result<(), String> {
                 .map(|o| describe(at, o)),
         );
     }
-    while let Some(deadline) = conversation.next_deadline() {
+    // The rescan interval does not keep a scenario running.
+    while let Some(deadline) = conversation.next_deadline().filter(|&d| {
+        d <= last || !(conversation.idle() && Some(d) == conversation.rescan_deadline())
+    }) {
         actual.extend(
             conversation
                 .tick(deadline, &mut stubs)
@@ -438,17 +483,13 @@ fn scenarios() {
     for path in &paths {
         let text = fs::read_to_string(path).unwrap();
         // This intake implements no extensions, so their scenarios do not apply (NICE-EXT-001).
-        let header: Extensions = serde_yaml_ng::from_str(&text)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let header: Extensions =
+            serde_yaml_ng::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         if !header.extensions.is_empty() {
             continue;
         }
-        // Nor does it offer the backfill capability, so scenarios that need it do not apply (NICE-CONF-003).
-        if header.capabilities.iter().any(|c| c == "backfill") {
-            continue;
-        }
-        let scenario: Scenario = serde_yaml_ng::from_str(&text)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let scenario: Scenario =
+            serde_yaml_ng::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let id = scenario.id.clone();
         if let Err(error) = run(scenario) {
             failures.push(format!("{id}\n  {error}"));

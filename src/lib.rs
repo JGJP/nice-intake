@@ -18,6 +18,7 @@ pub enum Capability {
     Edits,
     Reactions,
     ParticipantKind,
+    Backfill,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +37,8 @@ pub struct Timers {
     pub hard_cap: Time,
     /// `None` when the intake is configured without one.
     pub acknowledgement_timeout: Option<Time>,
+    /// Needed with `Backfill`.
+    pub rescan_interval: Option<Time>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +93,27 @@ pub enum Event {
     DefaultAgent {
         agent: Option<String>,
     },
+    /// The conversation's recent messages, answering a rescan request.
+    Backfill {
+        messages: Vec<Backfilled>,
+    },
+}
+
+/// A message returned by a backfill, with when it was sent. `sent` may be negative:
+/// before the caller's clock began.
+#[derive(Clone, Debug)]
+pub struct Backfilled {
+    pub message: Message,
+    pub sent: i64,
+}
+
+/// What a conversation must keep across restarts with `Backfill` (NICE-SCAN-007).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Memory {
+    /// When the intake began keeping state for the conversation.
+    pub began: Time,
+    /// The ids of every message seen.
+    pub seen: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +135,9 @@ pub enum Output {
         history: Vec<Message>,
     },
     Notification(Notification),
+    /// Asks the harness for the conversation's recent messages, to answer with
+    /// [`Event::Backfill`].
+    Rescan,
 }
 
 /// What a dispatched turn calls for from the agent.
@@ -256,6 +283,12 @@ pub struct Conversation {
     log: Vec<Message>,
     agent_caused_handovers: u32,
     loop_suppressed: bool,
+    /// When each message in `log` was sent, as far as the intake knows.
+    sent: HashMap<String, i64>,
+    /// With `Backfill`. A real intake would bound this.
+    seen: HashSet<String>,
+    began: Time,
+    rescan_at: Option<Time>,
 }
 
 impl Conversation {
@@ -271,7 +304,54 @@ impl Conversation {
             log: Vec::new(),
             agent_caused_handovers: 0,
             loop_suppressed: false,
+            sent: HashMap::new(),
+            seen: HashSet::new(),
+            began: 0,
+            rescan_at: None,
         }
+    }
+
+    /// Starts the intake, or restarts it with the memory it kept. With `Backfill`
+    /// this asks for a rescan (NICE-SCAN-001).
+    pub fn start(&mut self, now: Time, memory: Option<Memory>) -> Vec<Output> {
+        let memory = memory.unwrap_or(Memory {
+            began: now,
+            seen: Vec::new(),
+        });
+        self.began = memory.began;
+        self.seen = memory.seen.into_iter().collect();
+        if !self.has(Capability::Backfill) {
+            return Vec::new();
+        }
+        self.rescan_at = Some(now + self.rescan_interval());
+        vec![Output::Rescan]
+    }
+
+    /// What to keep across restarts and pass back to [`start`](Self::start).
+    pub fn memory(&self) -> Memory {
+        let mut seen: Vec<String> = self.seen.iter().cloned().collect();
+        seen.sort();
+        Memory {
+            began: self.began,
+            seen,
+        }
+    }
+
+    /// When the next rescan is due.
+    pub fn rescan_deadline(&self) -> Option<Time> {
+        self.rescan_at
+    }
+
+    /// Whether nothing but the next rescan is pending.
+    pub fn idle(&self) -> bool {
+        self.turn.is_none() && self.acknowledge_at.is_none() && self.typing.is_empty()
+    }
+
+    fn rescan_interval(&self) -> Time {
+        self.config
+            .timers
+            .rescan_interval
+            .expect("an intake with backfill has a rescan interval (NICE-SCAN-002)")
     }
 
     pub fn has_open_turn(&self) -> bool {
@@ -314,6 +394,7 @@ impl Conversation {
         let typing = self.typing.values().copied().min();
         [
             self.acknowledge_at,
+            self.rescan_at,
             turn.and_then(|t| t.hard_cap),
             phase,
             typing,
@@ -336,6 +417,11 @@ impl Conversation {
     // hard cap wins, and a typing expiry is seen before the quiet window so the
     // judgement is asked without delay.
     fn lapse(&mut self, at: Time, judge: &mut dyn Judge, out: &mut Vec<Output>) {
+        if self.rescan_at == Some(at) {
+            self.rescan_at = Some(at + self.rescan_interval());
+            out.push(Output::Rescan);
+            return;
+        }
         if self.acknowledge_at == Some(at) {
             self.acknowledge_at = None;
             out.push(Output::Notification(Notification::Acknowledge));
@@ -411,6 +497,9 @@ impl Conversation {
             Event::DefaultAgent { agent } if self.has(Capability::ParticipantKind) => {
                 self.default_agent = agent;
             }
+            Event::Backfill { messages } if self.has(Capability::Backfill) => {
+                self.on_backfill(messages, now, judge, &mut out)
+            }
             _ => {}
         }
         out
@@ -423,6 +512,11 @@ impl Conversation {
         judge: &mut dyn Judge,
         out: &mut Vec<Output>,
     ) {
+        // A seen message has no effect (NICE-SCAN-006).
+        if self.has(Capability::Backfill) && !self.seen.insert(message.id.clone()) {
+            return;
+        }
+        self.sent.insert(message.id.clone(), now as i64);
         self.log.push(message.clone());
         if message.sender == self.config.self_id {
             self.own_messages.insert(message.id);
@@ -791,6 +885,50 @@ impl Conversation {
         }
         if turn.is_addressed_sender(sender) {
             turn.phase = Phase::Quiet(now + self.config.timers.quiet_window);
+        }
+    }
+
+    fn on_backfill(
+        &mut self,
+        mut messages: Vec<Backfilled>,
+        now: Time,
+        judge: &mut dyn Judge,
+        out: &mut Vec<Output>,
+    ) {
+        messages.sort_by_key(|b| b.sent);
+        for Backfilled { message, sent } in messages {
+            if self.seen.contains(&message.id) {
+                // A seen message is never processed again, but may show a missed edit (NICE-SCAN-005).
+                let held = self.log.iter().find(|m| m.id == message.id);
+                let changed =
+                    held.is_some_and(|m| m.text != message.text || m.mentions != message.mentions);
+                if changed && self.has(Capability::Edits) {
+                    self.on_edit(
+                        &message.sender,
+                        &message.id,
+                        message.text,
+                        Some(message.mentions),
+                        now,
+                        out,
+                    );
+                }
+            } else if message.sender != self.config.self_id && sent >= self.began as i64 {
+                // Missed, so handled as if it had just arrived (NICE-SCAN-003).
+                self.on_message(message, now, judge, out);
+            } else {
+                // Only joins the history, in its place (NICE-SCAN-004).
+                self.seen.insert(message.id.clone());
+                if message.sender == self.config.self_id {
+                    self.own_messages.insert(message.id.clone());
+                }
+                let at = self
+                    .log
+                    .iter()
+                    .position(|m| self.sent.get(&m.id).is_some_and(|&s| s > sent))
+                    .unwrap_or(self.log.len());
+                self.sent.insert(message.id.clone(), sent);
+                self.log.insert(at, message);
+            }
         }
     }
 

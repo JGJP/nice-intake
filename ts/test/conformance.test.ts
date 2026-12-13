@@ -25,6 +25,7 @@ interface Scenario {
     incomplete_turn_timeout: number
     hard_cap: number
     acknowledgement_timeout?: number
+    rescan_interval?: number
   }
   backstop?: number
   history_limit?: number
@@ -43,6 +44,7 @@ interface ScenarioEvent {
   reply_to?: string
   target?: string
   agent?: string
+  messages?: { id: string; sender: string; sent: number; text?: string; mentions?: string[]; reply_to?: string }[]
 }
 
 interface Stub {
@@ -61,6 +63,7 @@ interface Expected {
   notification?: string
   target?: string
   by?: string
+  request?: string
 }
 
 const root = join(import.meta.dirname, '../..')
@@ -111,6 +114,8 @@ function event(e: ScenarioEvent): Event {
       return { type: 'agent_done' }
     case 'default_agent':
       return { type: 'default_agent', agent: e.agent }
+    case 'backfill':
+      return { type: 'backfill', messages: e.messages!.map(({ sent, ...message }) => ({ message, sent })) }
     default:
       return { type: e.type, sender }
   }
@@ -120,6 +125,7 @@ const ids = (list: Message[]) => list.map((m) => m.id)
 
 /** The output as the scenario would list it. */
 function describe(at: number, output: Output): string {
+  if ('request' in output) return `${at} request ${output.request}`
   if ('notification' in output) {
     const by = 'by' in output ? ` by ${output.by}` : ''
     return `${at} notification ${output.notification}${'target' in output ? ` ${output.target}` : ''}${by}`
@@ -132,6 +138,7 @@ function describe(at: number, output: Output): string {
 }
 
 function describeExpected(e: Expected): string {
+  if (e.request) return `${e.at} request ${e.request}`
   if (!e.decision) return `${e.at} notification ${e.notification}${e.target ? ` ${e.target}` : ''}${e.by ? ` by ${e.by}` : ''}`
   if (!e.turn) return `${e.at} ${e.decision}`
   const effect = e.effect ? ` ${e.effect}` : ''
@@ -155,6 +162,7 @@ async function run(scenario: Scenario): Promise<string[]> {
       incompleteTurnTimeout: timers.incomplete_turn_timeout,
       hardCap: timers.hard_cap,
       acknowledgementTimeout: timers.acknowledgement_timeout,
+      rescanInterval: timers.rescan_interval,
     },
     backstop: scenario.backstop,
     historyLimit: scenario.history_limit ?? 50,
@@ -164,6 +172,8 @@ async function run(scenario: Scenario): Promise<string[]> {
   const judge = stubs(remaining, errors)
   const actual: { at: number; output: Output }[] = []
   const record = (at: number, outputs: Output[]) => actual.push(...outputs.map((output) => ({ at, output })))
+  // The intake starts at 0.
+  record(0, conversation.start(0))
 
   // An event at exactly a lapse time is processed before the lapse.
   const lapseUntil = async (limit: number) => {
@@ -177,7 +187,16 @@ async function run(scenario: Scenario): Promise<string[]> {
     // The state must survive being stored and loaded between any two calls.
     conversation.state = JSON.parse(JSON.stringify(conversation.state))
   }
-  await lapseUntil(Infinity)
+  const last = scenario.events.at(-1)?.at ?? 0
+  await lapseUntil(last + 1)
+  // The rescan interval does not keep a scenario running.
+  for (
+    let at = conversation.nextDeadline();
+    at !== undefined && !(conversation.idle && at === conversation.state.rescanAt);
+    at = conversation.nextDeadline()
+  ) {
+    record(at, await conversation.tick(at, judge))
+  }
 
   const expected = scenario.expect.map(describeExpected)
   const described = actual.map(({ at, output }) => describe(at, output))
@@ -203,8 +222,6 @@ for (const file of readdirSync(dir).sort()) {
   const scenario: Scenario = parse(readFileSync(join(dir, file), 'utf8'))
   // This intake implements no extensions, so their scenarios do not apply (NICE-EXT-001).
   if (scenario.extensions?.length) continue
-  // Nor does it offer the backfill capability, so scenarios that need it do not apply (NICE-CONF-003).
-  if ((scenario.capabilities as string[]).includes('backfill')) continue
   test(scenario.id, async () => {
     const errors = await run(scenario)
     assert.ok(!errors.length, errors.join('\n  '))

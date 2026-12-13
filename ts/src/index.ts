@@ -18,6 +18,7 @@ export type Capability =
   | 'edits'
   | 'reactions'
   | 'participant_kind'
+  | 'backfill'
 
 /** How a mid-work turn bears on the work in progress. */
 export type Effect = 'separate' | 'change' | 'cancel'
@@ -40,6 +41,8 @@ export interface Timers {
   hardCap: Time
   /** Absent when the intake is configured without one. */
   acknowledgementTimeout?: Time
+  /** Needed with `backfill`. */
+  rescanInterval?: Time
 }
 
 export interface Config {
@@ -77,6 +80,8 @@ export type Event<M extends Message = Message> =
   | { type: 'agent_done' }
   /** Sets the conversation's default agent, or clears it when `agent` is absent. */
   | { type: 'default_agent'; agent?: string }
+  /** The conversation's recent messages, answering a rescan request. `sent` may be before the caller's clock began. */
+  | { type: 'backfill'; messages: { message: M; sent: Time }[] }
 
 export type Output<M extends Message = Message> =
   | { decision: 'wait' }
@@ -88,6 +93,8 @@ export type Output<M extends Message = Message> =
   /** Another agent, `by`, has taken a message this agent was handed. */
   | { notification: 'claimed'; target: string; by: string }
   | { notification: 'acknowledge' }
+  /** Asks the harness for the conversation's recent messages, to answer with a `backfill` event. */
+  | { request: 'rescan' }
 
 type Answer<T> = T | undefined | Promise<T | undefined>
 
@@ -135,6 +142,12 @@ export interface State<M extends Message = Message> {
   log: M[]
   agentCausedHandovers: number
   loopSuppressed: boolean
+  /** With `backfill`: when the intake began keeping state, the ids of the messages it has seen, and when the next rescan is due. */
+  began?: Time
+  seen?: string[]
+  rescanAt?: Time
+  /** When each message in `log` was sent, as far as the intake knows. */
+  sent?: Record<string, Time>
 }
 
 const hasAddressed = (turn: Turn<Message>) => turn.entries.some((e) => e.addressed)
@@ -170,11 +183,38 @@ export class Conversation<M extends Message = Message> {
     return this.state.work !== undefined
   }
 
+  /** Whether nothing but the next rescan is pending. */
+  get idle(): boolean {
+    const { turn, acknowledgeAt, typing } = this.state
+    return turn === undefined && acknowledgeAt === undefined && Object.keys(typing).length === 0
+  }
+
+  /**
+   * Starts the intake, or restarts it on a state that was kept, which with `backfill` must
+   * survive a restart (NICE-SCAN-007). With `backfill` this asks for a rescan (NICE-SCAN-001).
+   */
+  start(now: Time): Output<M>[] {
+    if (!this.#has('backfill')) return []
+    const state = this.state
+    state.began ??= now
+    state.seen ??= state.log.map((m) => m.id)
+    state.rescanAt = now + this.#rescanInterval()
+    return [{ request: 'rescan' }]
+  }
+
+  #rescanInterval(): Time {
+    const interval = this.config.timers.rescanInterval
+    if (interval === undefined) throw new Error('an intake with backfill needs a rescan interval (NICE-SCAN-002)')
+    return interval
+  }
+
   /** The earliest time at which `tick` has something to do. */
   nextDeadline(): Time | undefined {
-    const { turn, acknowledgeAt, typing } = this.state
+    const { turn, acknowledgeAt, typing, rescanAt } = this.state
     const phase = turn && 'at' in turn.phase ? turn.phase.at : undefined
-    const deadlines = [acknowledgeAt, turn?.hardCap, phase, ...Object.values(typing)].filter((at) => at !== undefined)
+    const deadlines = [acknowledgeAt, rescanAt, turn?.hardCap, phase, ...Object.values(typing)].filter(
+      (at) => at !== undefined,
+    )
     return deadlines.length ? Math.min(...deadlines) : undefined
   }
 
@@ -215,6 +255,11 @@ export class Conversation<M extends Message = Message> {
   // judgement is asked without delay.
   async #lapse(at: Time, judge: Judge<M>, out: Output<M>[]): Promise<void> {
     const state = this.state
+    if (state.rescanAt === at) {
+      state.rescanAt = at + this.#rescanInterval()
+      out.push({ request: 'rescan' })
+      return
+    }
     if (state.acknowledgeAt === at) {
       state.acknowledgeAt = undefined
       out.push({ notification: 'acknowledge' })
@@ -280,15 +325,19 @@ export class Conversation<M extends Message = Message> {
         return
       case 'default_agent':
         if (this.#has('participant_kind')) state.defaultAgent = event.agent
+        return
+      case 'backfill':
+        if (this.#has('backfill')) return this.#onBackfill(event.messages, now, judge, out)
     }
   }
 
   async #onMessage(message: M, now: Time, judge: Judge<M>, out: Output<M>[]): Promise<void> {
     const state = this.state
-    const keep = this.config.retention ?? Infinity
-    state.log.push(message)
-    if (state.log.length > keep) state.log.splice(0, state.log.length - keep)
+    // A seen message has no effect (NICE-SCAN-006).
+    if (this.#has('backfill') && !this.#see(message.id)) return
+    this.#record(message, now, state.log.length)
     if (message.sender === this.config.self) {
+      const keep = this.config.retention ?? Infinity
       state.ownMessages.push(message.id)
       if (state.ownMessages.length > keep) state.ownMessages.splice(0, state.ownMessages.length - keep)
       state.acknowledgeAt = undefined
@@ -498,6 +547,52 @@ export class Conversation<M extends Message = Message> {
       turn.hardCap = now + this.config.timers.hardCap
     }
     if (isAddressedSender(turn, edit.sender)) turn.phase = { kind: 'quiet', at: now + this.config.timers.quietWindow }
+  }
+
+  /** Marks a message seen. False if it already was. */
+  #see(id: string): boolean {
+    const seen = (this.state.seen ??= [])
+    if (seen.includes(id)) return false
+    seen.push(id)
+    const keep = this.config.retention ?? Infinity
+    if (seen.length > keep) seen.splice(0, seen.length - keep)
+    return true
+  }
+
+  /** Adds a message to the log at `index`, sent at `sent`. */
+  #record(message: M, sent: Time, index: number): void {
+    const state = this.state
+    const keep = this.config.retention ?? Infinity
+    state.log.splice(index, 0, message)
+    if (this.#has('backfill')) (state.sent ??= {})[message.id] = sent
+    if (state.log.length > keep) {
+      for (const dropped of state.log.splice(0, state.log.length - keep)) delete state.sent?.[dropped.id]
+    }
+  }
+
+  async #onBackfill(backfilled: { message: M; sent: Time }[], now: Time, judge: Judge<M>, out: Output<M>[]): Promise<void> {
+    const state = this.state
+    for (const { message, sent } of [...backfilled].sort((a, b) => a.sent - b.sent)) {
+      if (state.seen?.includes(message.id)) {
+        // A seen message is never processed again, but may show a missed edit (NICE-SCAN-005).
+        const held = state.log.find((m) => m.id === message.id)
+        const changed =
+          held && (held.text !== message.text || !sameMentions(held.mentions ?? [], message.mentions ?? []))
+        if (changed && this.#has('edits')) {
+          const { sender, id: target, text, mentions = [] } = message
+          this.#onEdit({ type: 'edit', sender, target, text, mentions }, now, out)
+        }
+      } else if (message.sender !== this.config.self && sent >= (state.began ?? 0)) {
+        // Missed, so handled as if it had just arrived (NICE-SCAN-003).
+        await this.#onMessage(message, now, judge, out)
+      } else {
+        // Only joins the history, in its place (NICE-SCAN-004).
+        this.#see(message.id)
+        if (message.sender === this.config.self) state.ownMessages.push(message.id)
+        const index = state.log.findIndex((m) => (state.sent?.[m.id] ?? -Infinity) > sent)
+        this.#record(message, sent, index === -1 ? state.log.length : index)
+      }
+    }
   }
 
   #onDelete(target: string, out: Output<M>[]): void {
