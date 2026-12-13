@@ -44,8 +44,11 @@ pub struct Config {
     /// This agent's participant id.
     pub self_id: String,
     pub capabilities: HashSet<Capability>,
-    /// Participants known to be agents. Only read with `ParticipantKind`.
+    /// The other participants known to be agents. Only read with `ParticipantKind`.
     pub agents: HashSet<String>,
+    /// This agent's id as the other agents' intakes know it, where `self_id` is a
+    /// local name. Only used to order the agents.
+    pub known_as: Option<String>,
     pub timers: Timers,
     pub backstop: Option<u32>,
     /// How many earlier messages are handed over alongside a turn.
@@ -83,6 +86,10 @@ pub enum Event {
         sender: String,
     },
     AgentDone,
+    /// Sets the conversation's default agent, or clears it when `agent` is `None`.
+    DefaultAgent {
+        agent: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,11 +101,13 @@ pub enum Output {
         turn: Vec<Message>,
         effect: Option<Effect>,
         response: Response,
+        recipient: Option<Recipient>,
         history: Vec<Message>,
     },
     Prompt {
         turn: Vec<Message>,
         effect: Option<Effect>,
+        recipient: Option<Recipient>,
         history: Vec<Message>,
     },
     Notification(Notification),
@@ -119,12 +128,26 @@ pub enum Effect {
     Cancel,
 }
 
+/// Set on a turn that asks something of an agent without saying which, in a
+/// conversation with other agents: `Presumed` when the rules picked this agent,
+/// `Unknown` when they picked none and this agent is the one to ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recipient {
+    Presumed,
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notification {
     /// Id of a message the agent was handed that has since been edited.
     Edit(String),
     /// Id of a message the agent was handed that has since been deleted.
     Delete(String),
+    /// Another agent, `by`, has taken message `target`, which this agent was handed.
+    Claimed {
+        target: String,
+        by: String,
+    },
     Acknowledge,
 }
 
@@ -135,9 +158,20 @@ impl PartialEq for Message {
 }
 impl Eq for Message {}
 
+/// The addressed judgement's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Addressed {
+    Yes,
+    No,
+    /// The message asks something of an agent and not which one. Only counts
+    /// where there are other agents.
+    Unclear,
+}
+
 /// The five judgements. `None` means the judgement failed.
 pub trait Judge {
-    fn addressed(&mut self, message: &Message, turn: &[Message]) -> Option<bool>;
+    /// `turn` is the open turn before `message` joined it.
+    fn addressed(&mut self, message: &Message, turn: &[Message]) -> Option<Addressed>;
     fn complete(&mut self, turn: &[Message]) -> Option<bool>;
     fn is_loop(&mut self, turn: &[Message]) -> Option<bool>;
     /// `work` is every message handed over since the agent became busy.
@@ -163,10 +197,19 @@ enum Phase {
     IncompleteTyping,
 }
 
+/// How a message came to be addressed through the addressed judgement.
+#[derive(Clone, Copy, PartialEq)]
+enum Via {
+    Judged,
+    Recipient(Recipient),
+}
+
 #[derive(Clone)]
 struct Entry {
     message: Message,
     addressed: bool,
+    /// Set on a message addressed through the addressed judgement.
+    via: Option<Via>,
 }
 
 #[derive(Clone)]
@@ -196,6 +239,8 @@ impl Turn {
 struct Busy {
     /// Every message handed over since the agent became busy.
     work: Vec<Message>,
+    /// The messages in `work` that were addressed through the addressed judgement.
+    judged: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -203,6 +248,7 @@ pub struct Conversation {
     config: Config,
     turn: Option<Turn>,
     busy: Option<Busy>,
+    default_agent: Option<String>,
     acknowledge_at: Option<Time>,
     typing: HashMap<String, Time>,
     own_messages: HashSet<String>,
@@ -218,6 +264,7 @@ impl Conversation {
             config,
             turn: None,
             busy: None,
+            default_agent: None,
             acknowledge_at: None,
             typing: HashMap::new(),
             own_messages: HashSet::new(),
@@ -361,6 +408,9 @@ impl Conversation {
                 self.busy = None;
                 self.acknowledge_at = None;
             }
+            Event::DefaultAgent { agent } if self.has(Capability::ParticipantKind) => {
+                self.default_agent = agent;
+            }
             _ => {}
         }
         out
@@ -384,15 +434,18 @@ impl Conversation {
             self.agent_caused_handovers = 0;
             self.loop_suppressed = false;
         }
+        self.claim(&message, out);
         let had_addressed = self.turn.as_ref().is_some_and(Turn::has_addressed);
-        let addressed = match self.resolve(&message.mentions, message.reply_to.as_deref()) {
-            Some(addressed) => addressed,
-            None if had_addressed => false,
-            None => {
-                let turn = self.turn.as_ref().map(Turn::messages).unwrap_or_default();
-                judge.addressed(&message, &turn) == Some(true)
-            }
+        let resolved = self.resolve(
+            &message.sender,
+            &message.mentions,
+            message.reply_to.as_deref(),
+        );
+        let via = match resolved {
+            None if !had_addressed => self.judge_addressed(&message, judge),
+            _ => None,
         };
+        let addressed = resolved.unwrap_or(via.is_some());
 
         let quiet = Phase::Quiet(now + self.config.timers.quiet_window);
         let turn = self.turn.get_or_insert_with(|| Turn {
@@ -401,7 +454,11 @@ impl Conversation {
             hard_cap: None,
         });
         let sender = message.sender.clone();
-        turn.entries.push(Entry { message, addressed });
+        turn.entries.push(Entry {
+            message,
+            addressed,
+            via,
+        });
         if !turn.has_addressed() {
             self.turn = None;
             out.push(Output::Ignore);
@@ -416,8 +473,101 @@ impl Conversation {
         }
     }
 
+    /// Asks the addressed judgement about an ambiguous message and applies section 5.1
+    /// to its answer. `None` means not addressed.
+    fn judge_addressed(&self, message: &Message, judge: &mut dyn Judge) -> Option<Via> {
+        let others = self.has(Capability::ParticipantKind) && !self.config.agents.is_empty();
+        let standing = self.default_agent.as_deref().filter(|_| others);
+        // With another agent as the default, an ambiguous message is not for this one (NICE-ADDR-009).
+        if standing.is_some_and(|agent| agent != self.config.self_id) {
+            return None;
+        }
+        let turn = self.turn.as_ref().map(Turn::messages).unwrap_or_default();
+        match judge.addressed(message, &turn)? {
+            Addressed::Yes => Some(Via::Judged),
+            Addressed::Unclear if standing.is_some() => Some(Via::Judged),
+            Addressed::Unclear if others => match self.last_turned_to(message) {
+                Some(presumed) => (presumed == self.config.self_id).then_some(Recipient::Presumed),
+                None => self.sorts_first().then_some(Recipient::Unknown),
+            }
+            .map(Via::Recipient),
+            _ => None,
+        }
+    }
+
+    /// The agent the sender's most recent earlier message turned to: the one agent it
+    /// mentions, or with no agent mentioned, the agent whose message it replies to (NICE-ADDR-010).
+    fn last_turned_to(&self, message: &Message) -> Option<&str> {
+        let agent = |id: &str| id == self.config.self_id || self.is_agent(id);
+        let earlier = self.log.iter().rev();
+        for earlier in earlier.filter(|m| m.sender == message.sender && m.id != message.id) {
+            let mut mentioned: Vec<&String> = earlier
+                .mentions
+                .iter()
+                .filter(|id| self.has(Capability::Mentions) && agent(id))
+                .collect();
+            mentioned.dedup();
+            match mentioned[..] {
+                [one] => return Some(one),
+                [] if self.has(Capability::Replies) => {}
+                _ => continue,
+            }
+            let target = self
+                .log
+                .iter()
+                .find(|m| Some(&m.id) == earlier.reply_to.as_ref());
+            if let Some(target) = target.filter(|m| agent(&m.sender)) {
+                return Some(&target.sender);
+            }
+        }
+        None
+    }
+
+    /// Whether this agent's id comes first among the conversation's agents. That one
+    /// asks when no recipient is presumed.
+    fn sorts_first(&self) -> bool {
+        let own = self
+            .config
+            .known_as
+            .as_ref()
+            .unwrap_or(&self.config.self_id);
+        self.config.agents.iter().all(|other| own < other)
+    }
+
+    /// Another agent's reply to a message this intake took on a judgement claims that
+    /// message (NICE-ADDR-013).
+    fn claim(&mut self, message: &Message, out: &mut Vec<Output>) {
+        let Some(target) = message.reply_to.as_deref() else {
+            return;
+        };
+        if !self.has(Capability::Replies) || !self.is_agent(&message.sender) {
+            return;
+        }
+        let replied =
+            |m: &Message| m.sender == self.config.self_id && m.reply_to.as_deref() == Some(target);
+        if self.log.iter().any(replied) {
+            return;
+        }
+        if let Some(entry) = self.turn.as_mut().and_then(|turn| {
+            let mut entries = turn.entries.iter_mut();
+            entries.find(|e| e.message.id == target && e.via.is_some())
+        }) {
+            entry.addressed = false;
+            entry.via = None;
+        }
+        if let Some(busy) = self.busy.as_mut()
+            && busy.judged.iter().any(|id| id == target)
+        {
+            busy.judged.retain(|id| id != target);
+            out.push(Output::Notification(Notification::Claimed {
+                target: target.to_owned(),
+                by: message.sender.clone(),
+            }));
+        }
+    }
+
     /// Rules 1 to 4 of NICE-ADDR-001. `None` means ambiguous.
-    fn resolve(&self, mentions: &[String], reply_to: Option<&str>) -> Option<bool> {
+    fn resolve(&self, sender: &str, mentions: &[String], reply_to: Option<&str>) -> Option<bool> {
         if self.config.kind == ConversationKind::Direct {
             return Some(true);
         }
@@ -426,7 +576,10 @@ impl Conversation {
         } else {
             &[]
         };
-        let reply_to = reply_to.filter(|_| self.has(Capability::Replies));
+        // A reply to the sender's own message counts as no reply target (NICE-ADDR-007).
+        let reply_to = reply_to
+            .filter(|_| self.has(Capability::Replies))
+            .filter(|id| !self.log.iter().any(|m| m.id == *id && m.sender == sender));
         if mentions.contains(&self.config.self_id) {
             return Some(true);
         }
@@ -505,19 +658,33 @@ impl Conversation {
             self.agent_caused_handovers += 1;
         }
         let messages = turn.messages();
+        let addressed = || turn.entries.iter().filter(|e| e.addressed);
+        let judged = addressed()
+            .filter(|e| e.via.is_some())
+            .map(|e| e.message.id.clone());
         let effect = match self.busy.as_mut() {
             Some(busy) => {
                 let effect = judge.effect(&messages, &busy.work);
                 busy.work.extend(messages.iter().cloned());
+                busy.judged.extend(judged);
                 Some(effect.unwrap_or(Effect::Separate))
             }
             None => {
                 self.busy = Some(Busy {
                     work: messages.clone(),
+                    judged: judged.collect(),
                 });
                 None
             }
         };
+        // Only a turn with nothing clearly for this agent carries a recipient (NICE-ADDR-012).
+        let doubtful = addressed().all(|e| matches!(e.via, Some(Via::Recipient(_))));
+        let unknown = addressed().any(|e| e.via == Some(Via::Recipient(Recipient::Unknown)));
+        let recipient = doubtful.then_some(if unknown {
+            Recipient::Unknown
+        } else {
+            Recipient::Presumed
+        });
         self.acknowledge_at = self
             .config
             .timers
@@ -529,12 +696,14 @@ impl Conversation {
                 response: judge.response(&messages).unwrap_or(Response::Full),
                 turn: messages,
                 effect,
+                recipient,
                 history,
             }
         } else {
             Output::Prompt {
                 turn: messages,
                 effect,
+                recipient,
                 history,
             }
         });
@@ -593,9 +762,13 @@ impl Conversation {
         let had_addressed = self.turn.as_ref().unwrap().has_addressed();
         let entry = &self.turn.as_ref().unwrap().entries[index];
         let changed_mentions = mentions.filter(|new| *new != entry.message.mentions);
-        let resolved = changed_mentions
-            .as_ref()
-            .and_then(|new| self.resolve(new, entry.message.reply_to.as_deref()));
+        let resolved = changed_mentions.as_ref().and_then(|new| {
+            self.resolve(
+                &entry.message.sender,
+                new,
+                entry.message.reply_to.as_deref(),
+            )
+        });
 
         let turn = self.turn.as_mut().unwrap();
         let entry = &mut turn.entries[index];
@@ -605,6 +778,7 @@ impl Conversation {
         }
         if let Some(addressed) = resolved {
             entry.addressed = addressed;
+            entry.via = None;
         }
         if !turn.has_addressed() {
             self.turn = None;
@@ -626,6 +800,7 @@ impl Conversation {
             && busy.work.iter().any(|m| m.id == target)
         {
             busy.work.retain(|m| m.id != target);
+            busy.judged.retain(|id| id != target);
             out.push(Output::Notification(Notification::Delete(
                 target.to_owned(),
             )));

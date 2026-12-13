@@ -14,6 +14,8 @@ const TYPES = {
   ".wasm": "application/wasm",
 };
 const PER_MINUTE = 60;
+// Pages on other origins, such as the NICE Protocol homepage, that may ask for judgements.
+const ORIGINS = (process.env.ALLOWED_ORIGINS ?? "").split(",").map((origin) => origin.trim()).filter(Boolean);
 
 // Each judgement is one narrow question over the conversation. Paths in backticks point into the state.
 const QUESTIONS = {
@@ -117,12 +119,17 @@ async function read(request) {
 }
 
 function send(response, status, body, type = "application/json") {
-  response.writeHead(status, { "content-type": type, "cache-control": "no-cache" });
+  response.writeHead(status, { "content-type": type, "cache-control": "no-cache", ...response.cors });
   response.end(type === "application/json" ? JSON.stringify(body) : body);
 }
 
 createServer(async (request, response) => {
   const { pathname } = new URL(request.url, "http://localhost");
+  const origin = request.headers.origin;
+  if (origin && ORIGINS.includes(origin) && (pathname === "/health" || pathname === "/judge")) {
+    response.cors = { "access-control-allow-origin": origin, "access-control-allow-headers": "content-type", vary: "origin" };
+    if (request.method === "OPTIONS") return send(response, 204, "", "text/plain");
+  }
   try {
     if (pathname === "/health") return send(response, 200, { jev: Boolean(KEY) });
     if (pathname === "/judge") {

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use nice_intake::{
-    Capability, Config, Conversation, ConversationKind, Effect, Event, Judge, Message,
-    Notification, Output, Response, Time, Timers,
+    Addressed, Capability, Config, Conversation, ConversationKind, Effect, Event, Judge, Message,
+    Notification, Output, Recipient, Response, Time, Timers,
 };
 use serde::Deserialize;
 
@@ -27,6 +27,12 @@ struct Scenario {
     #[serde(default)]
     judgements: VecDeque<Stub>,
     expect: Vec<Expected>,
+}
+
+#[derive(Deserialize)]
+struct Extensions {
+    #[serde(default)]
+    extensions: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +61,7 @@ struct ScenarioEvent {
     mentions: Option<Vec<String>>,
     reply_to: Option<String>,
     target: Option<String>,
+    agent: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -71,8 +78,10 @@ struct Expected {
     effect: Option<String>,
     response: Option<String>,
     history: Option<Vec<String>>,
+    recipient: Option<String>,
     notification: Option<String>,
     target: Option<String>,
+    by: Option<String>,
 }
 
 struct Stubs {
@@ -108,8 +117,13 @@ impl Stubs {
 }
 
 impl Judge for Stubs {
-    fn addressed(&mut self, _: &Message, _: &[Message]) -> Option<bool> {
-        self.answer("addressed", "addressed")
+    fn addressed(&mut self, _: &Message, _: &[Message]) -> Option<Addressed> {
+        self.next("addressed").map(|answer| match answer.as_str() {
+            "addressed" => Addressed::Yes,
+            "not_addressed" => Addressed::No,
+            "unclear" => Addressed::Unclear,
+            other => panic!("unknown addressed answer {other}"),
+        })
     }
     fn complete(&mut self, _: &[Message]) -> Option<bool> {
         self.answer("complete", "complete")
@@ -175,6 +189,7 @@ fn event(e: ScenarioEvent) -> Event {
         },
         "reaction" => Event::Reaction { sender },
         "agent_done" => Event::AgentDone,
+        "default_agent" => Event::DefaultAgent { agent: e.agent },
         other => panic!("unknown event type {other}"),
     }
 }
@@ -193,6 +208,11 @@ fn describe(at: Time, output: &Output) -> (String, Vec<String>) {
         Some(Effect::Change) => " change",
         Some(Effect::Cancel) => " cancel",
     };
+    let doubt = |recipient: &Option<Recipient>| match recipient {
+        None => "",
+        Some(Recipient::Presumed) => " recipient presumed",
+        Some(Recipient::Unknown) => " recipient unknown",
+    };
     let text = match output {
         Output::Wait => format!("{at} wait"),
         Output::Ignore => format!("{at} ignore"),
@@ -200,19 +220,38 @@ fn describe(at: Time, output: &Output) -> (String, Vec<String>) {
             turn,
             effect,
             response,
+            recipient,
             ..
         } => {
             let minimal = match response {
                 Response::Minimal => " minimal",
                 Response::Full => "",
             };
-            format!("{at} dispatch [{}]{}{minimal}", ids(turn), mid_work(effect))
+            format!(
+                "{at} dispatch [{}]{}{minimal}{}",
+                ids(turn),
+                mid_work(effect),
+                doubt(recipient)
+            )
         }
-        Output::Prompt { turn, effect, .. } => {
-            format!("{at} prompt [{}]{}", ids(turn), mid_work(effect))
+        Output::Prompt {
+            turn,
+            effect,
+            recipient,
+            ..
+        } => {
+            format!(
+                "{at} prompt [{}]{}{}",
+                ids(turn),
+                mid_work(effect),
+                doubt(recipient)
+            )
         }
         Output::Notification(Notification::Edit(id)) => format!("{at} notification edit {id}"),
         Output::Notification(Notification::Delete(id)) => format!("{at} notification delete {id}"),
+        Output::Notification(Notification::Claimed { target, by }) => {
+            format!("{at} notification claimed {target} by {by}")
+        }
         Output::Notification(Notification::Acknowledge) => format!("{at} notification acknowledge"),
     };
     let history = match output {
@@ -230,20 +269,28 @@ fn describe_expected(e: &Expected) -> String {
             Some(turn) => {
                 let effect = e.effect.iter().map(|effect| format!(" {effect}"));
                 let minimal = e.response.iter().filter(|r| *r == "minimal");
+                let recipient = e.recipient.iter().map(|r| format!(" recipient {r}"));
                 format!(
-                    "{} {decision} [{}]{}{}",
+                    "{} {decision} [{}]{}{}{}",
                     e.at,
                     turn.join(", "),
                     effect.collect::<String>(),
-                    minimal.map(|_| " minimal").collect::<String>()
+                    minimal.map(|_| " minimal").collect::<String>(),
+                    recipient.collect::<String>()
                 )
             }
             None => format!("{} {decision}", e.at),
         },
-        (None, Some(kind)) => match &e.target {
-            Some(target) => format!("{} notification {kind} {target}", e.at),
-            None => format!("{} notification {kind}", e.at),
-        },
+        (None, Some(kind)) => {
+            let target = e.target.iter().map(|target| format!(" {target}"));
+            let by = e.by.iter().map(|by| format!(" by {by}"));
+            format!(
+                "{} notification {kind}{}{}",
+                e.at,
+                target.collect::<String>(),
+                by.collect::<String>()
+            )
+        }
         (None, None) => panic!("expected output with neither decision nor notification"),
     }
 }
@@ -272,6 +319,7 @@ fn run(scenario: Scenario) -> Result<(), String> {
             .filter(|p| p.kind.as_deref() == Some("agent"))
             .map(|p| p.id)
             .collect(),
+        known_as: None,
         timers: Timers {
             typing_expiry: scenario.timers.typing_expiry.unwrap_or(Time::MAX / 2),
             quiet_window: quiet_window
@@ -387,7 +435,14 @@ fn scenarios() {
     paths.sort();
     let mut failures = Vec::new();
     for path in &paths {
-        let scenario: Scenario = serde_yaml_ng::from_str(&fs::read_to_string(path).unwrap())
+        let text = fs::read_to_string(path).unwrap();
+        // This intake implements no extensions, so their scenarios do not apply (NICE-EXT-001).
+        let header: Extensions = serde_yaml_ng::from_str(&text)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if !header.extensions.is_empty() {
+            continue;
+        }
+        let scenario: Scenario = serde_yaml_ng::from_str(&text)
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let id = scenario.id.clone();
         if let Err(error) = run(scenario) {
