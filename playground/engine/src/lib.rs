@@ -122,7 +122,7 @@ fn run(f: impl FnOnce(&mut Conversation) -> Vec<Output>) -> usize {
         .iter()
         .map(|o| match o {
             Output::Wait => "wait".to_owned(),
-            Output::Ignore => "ignore".to_owned(),
+            Output::Ignore { .. } => "ignore".to_owned(),
             Output::Dispatch {
                 turn,
                 effect,

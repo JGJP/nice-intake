@@ -59,6 +59,7 @@ interface Expected {
   effect?: string
   response?: string
   history?: string[]
+  reason?: string
   recipient?: string
   notification?: string
   target?: string
@@ -130,7 +131,8 @@ function describe(at: number, output: Output): string {
     const by = 'by' in output ? ` by ${output.by}` : ''
     return `${at} notification ${output.notification}${'target' in output ? ` ${output.target}` : ''}${by}`
   }
-  if (output.decision === 'wait' || output.decision === 'ignore') return `${at} ${output.decision}`
+  if (output.decision === 'wait') return `${at} wait`
+  if (output.decision === 'ignore') return `${at} ignore${output.reason ? ` reason ${output.reason}` : ''}`
   const effect = output.effect ? ` ${output.effect}` : ''
   const minimal = output.decision === 'dispatch' && output.response === 'minimal' ? ' minimal' : ''
   const recipient = output.recipient ? ` recipient ${output.recipient}` : ''
@@ -140,7 +142,7 @@ function describe(at: number, output: Output): string {
 function describeExpected(e: Expected): string {
   if (e.request) return `${e.at} request ${e.request}`
   if (!e.decision) return `${e.at} notification ${e.notification}${e.target ? ` ${e.target}` : ''}${e.by ? ` by ${e.by}` : ''}`
-  if (!e.turn) return `${e.at} ${e.decision}`
+  if (!e.turn) return `${e.at} ${e.decision}${e.reason ? ` reason ${e.reason}` : ''}`
   const effect = e.effect ? ` ${e.effect}` : ''
   const minimal = e.response === 'minimal' ? ' minimal' : ''
   const recipient = e.recipient ? ` recipient ${e.recipient}` : ''

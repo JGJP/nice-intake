@@ -119,7 +119,11 @@ pub struct Memory {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     Wait,
-    Ignore,
+    /// `reason` is set when section 8 ignored the turn in place of handing it
+    /// over (NICE-LOOP-009).
+    Ignore {
+        reason: Option<Reason>,
+    },
     /// `effect` is set when the turn is handed over while the agent is busy.
     Dispatch {
         turn: Vec<Message>,
@@ -138,6 +142,12 @@ pub enum Output {
     /// Asks the harness for the conversation's recent messages, to answer with
     /// [`Event::Backfill`].
     Rescan,
+}
+
+/// Why a turn was ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Loop,
 }
 
 /// What a dispatched turn calls for from the agent.
@@ -283,6 +293,9 @@ pub struct Conversation {
     log: Vec<Message>,
     agent_caused_handovers: u32,
     loop_suppressed: bool,
+    /// When the last agent-caused turn was handed over, while this agent has
+    /// sent no message since (NICE-LOOP-007).
+    agent_handed_at: Option<Time>,
     /// When each message in `log` was sent, as far as the intake knows.
     sent: HashMap<String, i64>,
     /// With `Backfill`. A real intake would bound this.
@@ -304,6 +317,7 @@ impl Conversation {
             log: Vec::new(),
             agent_caused_handovers: 0,
             loop_suppressed: false,
+            agent_handed_at: None,
             sent: HashMap::new(),
             seen: HashSet::new(),
             began: 0,
@@ -520,6 +534,7 @@ impl Conversation {
         self.log.push(message.clone());
         if message.sender == self.config.self_id {
             self.own_messages.insert(message.id);
+            self.agent_handed_at = None;
             self.acknowledge_at = None;
             return;
         }
@@ -555,7 +570,7 @@ impl Conversation {
         });
         if !turn.has_addressed() {
             self.turn = None;
-            out.push(Output::Ignore);
+            out.push(Output::Ignore { reason: None });
             return;
         }
         if addressed && !had_addressed {
@@ -736,7 +751,10 @@ impl Conversation {
                 .filter(|e| e.addressed)
                 .all(|e| self.is_agent(&e.message.sender));
         if agent_caused {
-            if !self.loop_suppressed {
+            // A one-way turn is not counted, judged or stopped by the backstop
+            // (NICE-LOOP-007, NICE-LOOP-008).
+            let one_way = self.agent_handed_at.is_some();
+            if !self.loop_suppressed && !one_way {
                 self.loop_suppressed = if self.config.backstop == Some(self.agent_caused_handovers)
                 {
                     true
@@ -746,10 +764,15 @@ impl Conversation {
                 };
             }
             if self.loop_suppressed {
-                out.push(Output::Ignore);
+                out.push(Output::Ignore {
+                    reason: Some(Reason::Loop),
+                });
                 return;
             }
-            self.agent_caused_handovers += 1;
+            if !one_way {
+                self.agent_caused_handovers += 1;
+            }
+            self.agent_handed_at = Some(now);
         }
         let messages = turn.messages();
         let addressed = || turn.entries.iter().filter(|e| e.addressed);
@@ -876,7 +899,7 @@ impl Conversation {
         }
         if !turn.has_addressed() {
             self.turn = None;
-            out.push(Output::Ignore);
+            out.push(Output::Ignore { reason: None });
             return;
         }
         if !had_addressed {
@@ -920,6 +943,9 @@ impl Conversation {
                 self.seen.insert(message.id.clone());
                 if message.sender == self.config.self_id {
                     self.own_messages.insert(message.id.clone());
+                    if self.agent_handed_at.is_some_and(|at| sent >= at as i64) {
+                        self.agent_handed_at = None;
+                    }
                 }
                 let at = self
                     .log
@@ -950,7 +976,7 @@ impl Conversation {
         turn.entries.retain(|e| e.message.id != target);
         if turn.entries.len() != before && !turn.has_addressed() {
             self.turn = None;
-            out.push(Output::Ignore);
+            out.push(Output::Ignore { reason: None });
         }
     }
 }

@@ -8,7 +8,7 @@ use std::process::Command;
 
 use nice_intake::{
     Addressed, Backfilled, Capability, Config, Conversation, ConversationKind, Effect, Event,
-    Judge, Message, Notification, Output, Recipient, Response, Time, Timers,
+    Judge, Message, Notification, Output, Reason, Recipient, Response, Time, Timers,
 };
 use serde::Deserialize;
 
@@ -90,6 +90,7 @@ struct Expected {
     effect: Option<String>,
     response: Option<String>,
     history: Option<Vec<String>>,
+    reason: Option<String>,
     recipient: Option<String>,
     notification: Option<String>,
     target: Option<String>,
@@ -246,7 +247,10 @@ fn describe(at: Time, output: &Output) -> (String, Vec<String>) {
     };
     let text = match output {
         Output::Wait => format!("{at} wait"),
-        Output::Ignore => format!("{at} ignore"),
+        Output::Ignore { reason: None } => format!("{at} ignore"),
+        Output::Ignore {
+            reason: Some(Reason::Loop),
+        } => format!("{at} ignore reason loop"),
         Output::Dispatch {
             turn,
             effect,
@@ -314,7 +318,10 @@ fn describe_expected(e: &Expected) -> String {
                     recipient.collect::<String>()
                 )
             }
-            None => format!("{} {decision}", e.at),
+            None => {
+                let reason = e.reason.iter().map(|r| format!(" reason {r}"));
+                format!("{} {decision}{}", e.at, reason.collect::<String>())
+            }
         },
         (None, Some(kind)) => {
             let target = e.target.iter().map(|target| format!(" {target}"));

@@ -85,7 +85,8 @@ export type Event<M extends Message = Message> =
 
 export type Output<M extends Message = Message> =
   | { decision: 'wait' }
-  | { decision: 'ignore' }
+  /** `reason` is `'loop'` when section 8 ignored the turn in place of handing it over (NICE-LOOP-009). */
+  | { decision: 'ignore'; reason?: 'loop' }
   /** `effect` is set when the turn is handed over while the agent is busy. */
   | { decision: 'dispatch'; turn: M[]; response: Response; effect?: Effect; recipient?: Recipient; history: M[] }
   | { decision: 'prompt'; turn: M[]; effect?: Effect; recipient?: Recipient; history: M[] }
@@ -142,6 +143,8 @@ export interface State<M extends Message = Message> {
   log: M[]
   agentCausedHandovers: number
   loopSuppressed: boolean
+  /** When the last agent-caused turn was handed over, while this agent has sent no message since (NICE-LOOP-007). */
+  agentHandedAt?: Time
   /** With `backfill`: when the intake began keeping state, the ids of the messages it has seen, and when the next rescan is due. */
   began?: Time
   seen?: string[]
@@ -339,6 +342,7 @@ export class Conversation<M extends Message = Message> {
     if (message.sender === this.config.self) {
       const keep = this.config.retention ?? Infinity
       state.ownMessages.push(message.id)
+      state.agentHandedAt = undefined
       if (state.ownMessages.length > keep) state.ownMessages.splice(0, state.ownMessages.length - keep)
       state.acknowledgeAt = undefined
       return
@@ -475,14 +479,18 @@ export class Conversation<M extends Message = Message> {
       this.#has('participant_kind') &&
       closing.entries.filter((e) => e.addressed).every((e) => this.#isAgent(e.message.sender))
     if (agentCaused) {
+      // A one-way turn is not counted, judged or stopped by the backstop (NICE-LOOP-007, NICE-LOOP-008).
+      const oneWay = state.agentHandedAt !== undefined
       state.loopSuppressed ||=
-        this.config.backstop === state.agentCausedHandovers ||
-        (state.agentCausedHandovers >= 1 && (await ask(() => judge.loop(turn, history))) !== false)
+        !oneWay &&
+        (this.config.backstop === state.agentCausedHandovers ||
+          (state.agentCausedHandovers >= 1 && (await ask(() => judge.loop(turn, history))) !== false))
       if (state.loopSuppressed) {
-        out.push({ decision: 'ignore' })
+        out.push({ decision: 'ignore', reason: 'loop' })
         return
       }
-      state.agentCausedHandovers += 1
+      if (!oneWay) state.agentCausedHandovers += 1
+      state.agentHandedAt = now
     }
     let effect: Effect | undefined
     if (state.work) {
@@ -588,7 +596,10 @@ export class Conversation<M extends Message = Message> {
       } else {
         // Only joins the history, in its place (NICE-SCAN-004).
         this.#see(message.id)
-        if (message.sender === this.config.self) state.ownMessages.push(message.id)
+        if (message.sender === this.config.self) {
+          state.ownMessages.push(message.id)
+          if (sent >= (state.agentHandedAt ?? Infinity)) state.agentHandedAt = undefined
+        }
         const index = state.log.findIndex((m) => (state.sent?.[m.id] ?? -Infinity) > sent)
         this.#record(message, sent, index === -1 ? state.log.length : index)
       }
